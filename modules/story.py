@@ -1155,10 +1155,12 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     ranked = sorted(interesting,
                     key=lambda d: ({"DANGEROUS": 0, "SUSPICIOUS": 1, "NORMAL": 2}
                                    [level_and_phrase(d)[0]], d.first_seen or 0))
-    # ── Simplified view: plain words, few data, small tables, for a
-    # user/teacher. The spoofing sentence names no culprit; the
-    # attacks table below says who did what to whom, aggregated so
-    # it never lists twenty rows of the same thing. ──
+    # ── Simplified view: plain words, small tables, for a
+    # user/teacher, but monitoring 100% of what is there: every
+    # attack, device, credential, file and domain is listed, with
+    # no "+N more" cut anywhere. The spoofing sentence names no
+    # culprit; the attacks table below says who did what to whom,
+    # aggregated only so identical rows are not repeated. ──
     _spoof = [f for f in findings
               if f.pattern in ("arp_spoofing", "dns_spoofing")]
     if any(f.confidence == Confidence.HIGH for f in _spoof):
@@ -1179,7 +1181,7 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             return "unknown"
         if len(name) > 24 and name.isupper():  # NBNS encoded gibberish
             return "unknown"
-        return name[:32] if name else "unknown"
+        return name if name else "unknown"
 
     def _table(headers, rows):
         widths = [len(h) for h in headers]
@@ -1207,58 +1209,54 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
 
     simplified = ["SIMPLIFIED",
                   "The short version, in plain words. This version "
-                  "gives few, simplified data; the full detail is "
-                  "saved in the report file, not shown here.",
+                  "gives few, simplified data, but it lists 100% of "
+                  "what is there: every attack, device, credential, "
+                  "file and domain, nothing cut. The full technical "
+                  "detail is saved in the report file, not shown here.",
                   _spoof_line, ""]
 
-    # Attacks on the network, who to whom, aggregated.
+    # Attacks on the network, who to whom, every one of them.
     simplified.append("Attacks on the network:")
     _attacks = list(dict.fromkeys(attack_events))
     if _attacks:
         simplified += _table(
             ["Attack", "From", "To"],
             [(attack, _who(src), _who(dst) if dst in _ip_dev else dst)
-             for attack, src, dst in _attacks[:10]])
-        if len(_attacks) > 10:
-            simplified.append(
-                f"  and {len(_attacks) - 10} more, in the detail below")
+             for attack, src, dst in _attacks])
     else:
         simplified.append("  no network attacks were seen")
     simplified.append("")
 
-    # Devices: name or unknown, IP and MAC. Watch-list order first.
+    # Devices: every device, name or unknown, IP and MAC.
+    # Watch-list order first, but nobody is cut from the list.
     simplified.append("Devices:")
     _rank = {id(d): i for i, d in enumerate(ranked)}
     _devs = sorted(devices.values(),
                    key=lambda d: (_rank.get(id(d), len(ranked)),
                                   d.first_seen or 0, d.mac))
-    _devs = [d for d in _devs if d.mac]
     if _devs:
         simplified += _table(
             ["Name", "IP", "MAC"],
-            [(_clean_name(dev.name), dev.ip, dev.mac)
-             for dev in _devs[:25]])
-        if len(_devs) > 25:
-            simplified.append(f"  and {len(_devs) - 25} more devices")
+            [(_clean_name(dev.name), dev.ip, dev.mac or "unknown")
+             for dev in _devs])
     else:
         simplified.append("  no devices were seen")
     simplified.append("")
 
-    # Users and passwords in plain sight, only if there are any.
+    # Users and passwords in plain sight, every one of them.
     simplified.append("Users and passwords in plain sight:")
     _creds = list(dict.fromkeys(plain_credentials))
     if _creds:
         simplified += _table(
             ["User", "Password", "Service", "From", "To"],
             [(user, password, service, cip, sip)
-             for service, user, password, cip, sip in _creds[:25]])
-        if len(_creds) > 25:
-            simplified.append(f"  and {len(_creds) - 25} more")
+             for service, user, password, cip, sip in _creds])
     else:
         simplified.append("  none seen in plain sight")
     simplified.append("")
 
-    # Files sent in plain sight, grouped by sender, no question.
+    # Files sent in plain sight, grouped by sender, no question,
+    # every sender and every file name in full.
     simplified.append("Files sent in plain sight:")
     try:
         from modules.extractable import collect as _collect_files
@@ -1269,16 +1267,11 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         _by_sender = {}
         for item in _files:
             sender = item.get("src_ip") or "unknown"
-            name = item["name"]
-            if len(name) > 40:
-                name = name[:37] + "..."
-            _by_sender.setdefault(sender, []).append(name)
+            _by_sender.setdefault(sender, []).append(item["name"])
         simplified += _table(
             ["From", "Files"],
-            [(_who(sender), ", ".join(names[:10])
-              + (f", and {len(names) - 10} more"
-                 if len(names) > 10 else ""))
-             for sender, names in list(_by_sender.items())[:10]])
+            [(_who(sender), ", ".join(names))
+             for sender, names in _by_sender.items()])
     else:
         simplified.append("  no files were seen in plain sight")
     simplified.append("")
