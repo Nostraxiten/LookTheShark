@@ -14,7 +14,36 @@ WALLY = os.environ.get(
     "WALLY_PCAP",
     os.path.expanduser("~/workspace/user/files/donde_esta_wally.pcap"))
 
-STORY = """SUMMARY - DEVICES TO WATCH
+STORY = """SIMPLIFIED
+The short version, in plain words. This version gives few, simplified data; the full detail is below.
+Spoofing: yes. There is spoofing in this capture: a device pretends to be another device.
+
+Attacks on the network:
+  Attack       | From                         | To
+  -------------+------------------------------+------------------
+  ARP spoofing | 192.168.40.107 (IMPRESORA-02) | 192.168.40.2
+
+Devices:
+  Name         | IP             | MAC
+  -------------+----------------+-------------------
+  IMPRESORA-02 | 192.168.40.107 | b8:27:eb:f9:2f:04
+
+Users and passwords in plain sight:
+  User | Password | Service | From           | To
+  -----+----------+---------+----------------+---------------
+  demo | demo123  | FTP     | 192.168.40.107 | 192.168.40.12
+
+Files sent in plain sight:
+  From                         | Files
+  -----------------------------+----------
+  192.168.40.107 (IMPRESORA-02) | plan.txt
+
+Where each device goes:
+  IP             | Sites
+  ---------------+----------
+  192.168.40.107 | example.com
+
+SUMMARY - DEVICES TO WATCH
 One line per device.
 [DANGEROUS] supposed IMPRESORA-02 (192.168.40.107): contradiction
 
@@ -36,6 +65,8 @@ def test_normalize_presentation():
     assert normalize_presentation("legacy") == "legacy"
     assert normalize_presentation("LEGACY") == "legacy"
     assert normalize_presentation("new") == "new"
+    assert normalize_presentation("simplified") == "simplified"
+    assert normalize_presentation("SIMPLIFIED") == "simplified"
     assert normalize_presentation(None) == "new"
     assert normalize_presentation("whatever") == "new"
 
@@ -43,8 +74,9 @@ def test_normalize_presentation():
 def test_legacy_separates_sections_without_losing_data():
     lines = render_story(STORY, "legacy")
     text = "\n".join(lines)
-    for heading in ("SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
-                    "FLAG CANDIDATES", "PROTOCOL COVERAGE"):
+    for heading in ("SIMPLIFIED", "SUMMARY - DEVICES TO WATCH",
+                    "CAPTURE STORY", "FLAG CANDIDATES",
+                    "PROTOCOL COVERAGE"):
         assert heading in text
         # Each heading sits in its own ==== block.
         idx = lines.index(f"  {heading}")
@@ -56,8 +88,9 @@ def test_legacy_separates_sections_without_losing_data():
     # Every original line survives.
     for line in STORY.splitlines():
         if line.strip() and line.strip() not in (
-                "SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
-                "FLAG CANDIDATES", "PROTOCOL COVERAGE"):
+                "SIMPLIFIED", "SUMMARY - DEVICES TO WATCH",
+                "CAPTURE STORY", "FLAG CANDIDATES",
+                "PROTOCOL COVERAGE"):
             assert line in text
 
 
@@ -67,10 +100,32 @@ def test_new_presentation_is_the_flowing_story():
     assert "=" * 64 not in lines
 
 
+def test_simplified_presentation_only_few_data():
+    shown = "\n".join(render_story(STORY, "simplified"))
+    assert shown.startswith("SIMPLIFIED")
+    assert "Spoofing: yes" in shown
+    assert "Attacks on the network:" in shown
+    assert "ARP spoofing" in shown
+    assert "IMPRESORA-02 | 192.168.40.107 | b8:27:eb:f9:2f:04" in shown
+    assert "demo | demo123" in shown
+    assert "plan.txt" in shown
+    assert "example.com" in shown
+    # No auditor detail in the teacher version.
+    for heading in ("SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
+                    "FLAG CANDIDATES", "PROTOCOL COVERAGE"):
+        assert heading not in shown
+    finding = Finding(
+        title="ARP spoofing", description="x", severity="high",
+        confidence=Confidence.HIGH, module="story", evidence="y",
+        pattern="arp_spoofing")
+    assert render_findings([finding], "simplified") == []
+    assert render_files("1. plan.txt", "simplified") == []
+
+
 def test_split_story_sections_keeps_everything():
     sections = split_story_sections(STORY)
     assert [h for h, _b in sections] == [
-        "SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
+        "SIMPLIFIED", "SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
         "FLAG CANDIDATES", "PROTOCOL COVERAGE"]
 
 
@@ -115,6 +170,22 @@ def test_wally_both_presentations_same_truth():
         assert "SUMMARY - DEVICES TO WATCH" in shown
         assert "CAPTURE STORY" in shown
         assert "PROTOCOL COVERAGE" in shown
+    simplified = "\n".join(render_story(text, "simplified"))
+    assert simplified.startswith("SIMPLIFIED")
+    assert "Spoofing: yes" in simplified
+    assert "Attacks on the network:" in simplified
+    assert "ARP spoofing" in simplified
+    assert "192.168.40.107 (IMPRESORA-02)" in simplified
+    assert "IMPRESORA-02" in simplified
+    assert "192.168.40.107" in simplified
+    assert "b8:27:eb:f9:2f:04" in simplified
+    assert "Users and passwords in plain sight:" in simplified
+    assert "Files sent in plain sight:" in simplified
+    assert "plan_ampliacion.txt" in simplified
+    assert "Where each device goes:" in simplified
+    assert "cdn-actualiza.example" in simplified
+    assert "CAPTURE STORY" not in simplified
+    assert "PROTOCOL COVERAGE" not in simplified
     legacy = render_story(text, "legacy", width=60)
     # Short lines, except single unbreakable tokens (flags, URLs).
     assert all(len(line) <= 62 or len(line.split()) <= 2

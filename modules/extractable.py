@@ -40,27 +40,39 @@ _RANK = {"executable": 0, "archive": 1, "image": 2,
          "document": 3, "other": 4, "text": 5}
 
 
-def _entry(name, data, source):
+def _entry(name, data, source, src_ip="", dst_ip="", src_mac=""):
     name = unquote(str(name or "unnamed")).strip().strip('"')
     name = name.replace("\\", "/").rstrip("/").split("/")[-1] or "unnamed"
     return {"name": name, "size": len(data), "data": data, "source": source,
             "category": category(name, data),
-            "sha256": hashlib.sha256(data).hexdigest()}
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "src_ip": src_ip, "dst_ip": dst_ip, "src_mac": src_mac}
+
+
+_RELEVANT_PORTS = {20, 21, 25, 80, 110, 143}
 
 
 def _streams(packets):
     from modules.frames import iter_frames
+    frames = list(iter_frames(packets))
+    ftp_servers = {fr.ip_dst for fr in frames if fr.tcp_dport == 21}
     streams = defaultdict(list)
-    for fr in iter_frames(packets):
-        if fr.ip_src and fr.tcp_sport >= 0 and fr.payload:
+    for fr in frames:
+        if fr.ip_src and fr.tcp_sport >= 0 and fr.payload and \
+                (fr.tcp_sport in _RELEVANT_PORTS or
+                 fr.tcp_dport in _RELEVANT_PORTS or
+                 fr.ip_src in ftp_servers or
+                 fr.ip_dst in ftp_servers):
             key = tuple(sorted([(fr.ip_src, fr.tcp_sport),
                                 (fr.ip_dst, fr.tcp_dport)]))
             streams[key].append((fr.time, fr.ip_src, fr.tcp_sport,
-                                 fr.ip_dst, fr.tcp_dport, fr.payload))
+                                 fr.ip_dst, fr.tcp_dport, fr.payload,
+                                 fr.eth_src))
     return streams
 
 
-def _mail_attachments(raw, source, out):
+def _mail_attachments(raw, source, out, src_ip="", dst_ip="",
+                      src_mac=""):
     try:
         msg = BytesParser(policy=policy.default).parsebytes(raw)
     except Exception:
@@ -73,7 +85,8 @@ def _mail_attachments(raw, source, out):
             except Exception:
                 data = b""
             if data:
-                out.append(_entry(filename, data, source))
+                out.append(_entry(filename, data, source,
+                                  src_ip, dst_ip, src_mac))
 
 
 def collect(packets):
@@ -82,11 +95,24 @@ def collect(packets):
     ftp_names = []
     streams = _streams(packets)
 
-    # FTP control names first, so data streams can be labelled.
+    # FTP control names first, so data streams can be labelled with
+    # who sent the file: STOR is an upload (client -> server), RETR
+    # is a download (server -> client).
+    ftp_servers = set()
     for segments in streams.values():
-        text = b"".join(s[5] for s in segments if s[4] == 21)
+        client = [s for s in segments if s[4] == 21]
+        if client:
+            ftp_servers.add(client[0][3])
+        text = b"".join(s[5] for s in client)
         for verb, name in re.findall(rb"(RETR|STOR)\s+([^\r\n]+)", text):
-            ftp_names.append(name.decode("utf-8", "replace").strip())
+            if client:
+                _t, cip, _sp, sip, _dp, _data, cmac = client[0]
+                src, dst, mac = (cip, sip, cmac) if verb == b"STOR" \
+                    else (sip, cip, "")
+            else:
+                src = dst = mac = ""
+            ftp_names.append((name.decode("utf-8", "replace").strip(),
+                              src, dst, mac))
 
     for (a, b), segments in streams.items():
         ports = {a[1], b[1]}
@@ -110,25 +136,48 @@ def collect(packets):
                                       ctype.startswith(("application/", "image/"))):
                     if ctype == "text/html" and not disp:
                         continue
-                    found.append(_entry(name, body, "HTTP"))
-        # FTP data (classic port 20, either direction)
-        if 20 in ports:
+                    sender = next((s for s in segments if s[2] == 80),
+                                  None)
+                    found.append(_entry(
+                        name, body, "HTTP",
+                        sender[1] if sender else "",
+                        sender[3] if sender else "",
+                        sender[6] if sender else ""))
+        # FTP data: classic port 20, or a passive data stream to the
+        # FTP server while a RETR/STOR name is still waiting.
+        if 20 in ports or (ftp_names and 21 not in ports and
+                           not ports & {25, 80, 110, 143} and
+                           (a[0] in ftp_servers or
+                            b[0] in ftp_servers)):
             data = b"".join(s[5] for s in segments)
             if data:
-                name = ftp_names.pop(0) if ftp_names else "ftp-data.bin"
-                found.append(_entry(name, data, "FTP"))
+                name, src, dst, mac = ftp_names.pop(0) if ftp_names \
+                    else ("ftp-data.bin", segments[0][1],
+                          segments[0][3], segments[0][6])
+                found.append(_entry(name, data, "FTP", src, dst, mac))
         # Mail attachments
         if 25 in ports:
-            client = b"".join(s[5] for s in segments if s[4] == 25)
+            client_segs = [s for s in segments if s[4] == 25]
+            client = b"".join(s[5] for s in client_segs)
             data_m = re.search(rb"\r?\nDATA\r?\n(.*?)(?:\r?\n\.\r?\n|\Z)", client, re.S | re.I)
-            if data_m:
-                _mail_attachments(data_m.group(1), "SMTP attachment", found)
+            if data_m and client_segs:
+                s = client_segs[0]
+                _mail_attachments(data_m.group(1), "SMTP attachment",
+                                  found, s[1], s[3], s[6])
         if 110 in ports:
-            server = b"".join(s[5] for s in segments if s[2] == 110)
-            _mail_attachments(server, "POP3 attachment", found)
+            server_segs = [s for s in segments if s[2] == 110]
+            server = b"".join(s[5] for s in server_segs)
+            if server_segs:
+                s = server_segs[0]
+                _mail_attachments(server, "POP3 attachment", found,
+                                  s[1], s[3], s[6])
         if 143 in ports:
-            server = b"".join(s[5] for s in segments if s[2] == 143)
-            _mail_attachments(server, "IMAP attachment", found)
+            server_segs = [s for s in segments if s[2] == 143]
+            server = b"".join(s[5] for s in server_segs)
+            if server_segs:
+                s = server_segs[0]
+                _mail_attachments(server, "IMAP attachment", found,
+                                  s[1], s[3], s[6])
 
     seen, unique = set(), []
     for item in found:

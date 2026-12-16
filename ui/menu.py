@@ -189,13 +189,16 @@ def select_modules(console: Console) -> Optional[list]:
 def prompt_presentation(console: Console) -> str:
     """Asks how to present the analysis, before the scan runs.
 
-    Legacy is the old separated-sections layout; new is the flowing
-    summary-first story. Same data either way.
+    Super tech is everything; legacy is ordered sections with less
+    noise; simplified is the user/teacher version with few,
+    simplified data.
     """
     console.print()
     console.print(f"  [bold white]Presentation:[/]")
-    console.print(f"   [bold cyan][1][/] New - summary first, story by device")
-    console.print(f"   [bold cyan][2][/] Legacy - separated sections, as before")
+    console.print(f"   [bold cyan][1][/] Super tech - everything, full technical detail")
+    console.print(f"   [bold cyan][2][/] Legacy - ordered sections, less noise")
+    console.print(f"   [bold cyan][3][/] Simplified - for users/teachers; "
+                  "this version gives few, simplified data")
     console.print()
 
     try:
@@ -203,7 +206,12 @@ def prompt_presentation(console: Console) -> str:
     except (KeyboardInterrupt, EOFError):
         return "new"
 
-    return "legacy" if option.strip() in ("2", "legacy", "l") else "new"
+    choice = option.strip().lower()
+    if choice in ("2", "legacy", "l"):
+        return "legacy"
+    if choice in ("3", "simplified", "s"):
+        return "simplified"
+    return "new"
 
 
 def prompt_export_format(console: Console) -> Optional[str]:

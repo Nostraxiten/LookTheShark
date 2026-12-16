@@ -167,7 +167,21 @@ def _plausible_flag(text):
 # Known discovery/service ports above 1024: their constant tokens
 # (mDNS, SSDP, Spotify Connect...) are protocol, not covert keys.
 _KNOWN_SERVICE_PORTS = {1900, 3702, 5353, 5355, 57621, 1194, 4500,
-                        51820, 3389, 3306, 5432, 6379, 27017, 11211}
+                        51820, 3389, 3306, 5432, 6379, 27017, 11211,
+                        3478, 5349}  # STUN/TURN: tailnode etc. is protocol
+
+
+def _is_standard_router_alert(fr, value, raw=None):
+    """IPv4 option 148 is Router Alert (RFC 2113), mandatory on IGMP
+    reports to a multicast group with value 0/1/2. That is the
+    protocol working, not a rare/experimental covert carrier."""
+    if value != 148:
+        return False
+    if raw is not None and raw not in (b"\x00\x00", b"\x00\x01",
+                                       b"\x00\x02"):
+        return False
+    dst = fr.ip_dst or ""
+    return fr.ip_proto == 2 or dst.startswith("224.") or raw is not None
 
 
 def _flag_assessment(text):
@@ -253,6 +267,10 @@ def _header_channels(frames, findings, key_candidates, extra_ciphertexts):
             if len(entry) < 64:
                 entry.append((raw, fr))
     for (kind, value), entries in sorted(option_groups.items()):
+        if kind == "ipv4opt" and all(
+                _is_standard_router_alert(fr, value, raw)
+                for raw, fr in entries):
+            continue
         contents = []
         for raw, _fr in entries:
             if raw and raw not in contents:
@@ -355,6 +373,15 @@ def _header_channels(frames, findings, key_candidates, extra_ciphertexts):
                     pass
         fr, _reasons = anomalous[0]
         text = _readable_text(bytes(channel))
+        # Anomalous ARP fields alone are usually the ARP spoofing
+        # itself (already reported as an attack), proxy ARP or a
+        # broken stack. They are a covert-channel claim only when
+        # the field bytes actually read as text; otherwise the bytes
+        # are still offered silently as a possible ciphertext below.
+        if not text:
+            if len(channel) >= 16:
+                extra_ciphertexts.append(("ARP", bytes(channel), fr))
+            continue
         all_reasons = sorted({r for _f, rs in anomalous for r in rs})
         findings.append({
             "kind": "arp_field_channel",
@@ -437,13 +464,16 @@ def _header_channels(frames, findings, key_candidates, extra_ciphertexts):
             if len(icmp_groups[fr.icmp_id]) < 256:
                 icmp_groups[fr.icmp_id].append(fr)
     for icmp_id, group in icmp_groups.items():
-        if len(group) < 3:
+        # Three echo requests under one identifier is an ordinary
+        # ping burst, not a fragment channel. Five orderable
+        # fragments is the minimum shape worth naming.
+        if len(group) < 5:
             continue
         by_seq = {}
         for fr in group:
             if fr.icmp_seq >= 0 and fr.payload:
                 by_seq.setdefault(fr.icmp_seq, fr)
-        if len(by_seq) < 3:
+        if len(by_seq) < 5:
             continue
         seqs = sorted(by_seq)
         contiguous = seqs == list(range(seqs[0], seqs[0] + len(seqs)))
@@ -762,7 +792,8 @@ def hunt(frames, max_groups=400, sample_per_group=200,
                 label = f"experimental IPv6 option type 0x{value:02x}"
             elif kind == "ipv6ext":
                 label = f"IPv6 extension header {value}"
-            elif kind == "ipv4opt":
+            elif kind == "ipv4opt" and not _is_standard_router_alert(
+                    fr, value):
                 label = f"IPv4 option {value}"
             elif kind == "ntpext":
                 label = f"NTP extension field type 0x{value:04x}"
@@ -873,7 +904,16 @@ def hunt(frames, max_groups=400, sample_per_group=200,
                        "UDP/5353", "UDP/57621", "UDP/1900", "UDP/3702",
                        "UDP/5355", "UDP/137", "UDP/138", "UDP/123",
                        "UDP/67", "UDP/68", "UDP/69", "UDP/514",
-                       "UDP/520", "TCP/5353", "TCP/1900"}
+                       "UDP/520", "TCP/5353", "TCP/1900",
+                       # STUN/TURN (a constant "tailnode" marker is
+                       # Tailscale/STUN protocol, not a covert key),
+                       # IGMP, OSPF, VRRP and link-layer discovery:
+                       # their normal content is not covert news.
+                       "UDP/3478", "TCP/3478", "UDP/5349", "TCP/5349",
+                       "IP protocol 2", "IP protocol 89",
+                       "IP protocol 112",
+                       "ethertype 0x88cc", "ethertype 0x8809",
+                       "ethertype 0x888e", "ethertype 0x88e1"}
     encrypted_groups = []
     for proto, group in list(groups.items())[:max_groups]:
         payloads = [fr.payload for fr in group if fr.payload]
@@ -886,7 +926,8 @@ def hunt(frames, max_groups=400, sample_per_group=200,
         # Short random payloads cap out near 6 bits/byte by sample
         # size alone; 5.2 with low readability already means noise.
         looks_encrypted = avg_entropy >= 5.2 and readable < 0.75
-        if looks_encrypted and proto not in _known_encrypted:
+        if looks_encrypted and proto not in _known_encrypted and \
+                proto not in _known_readable:
             encrypted_groups.append((proto, group))
 
         # Repeated readable token while the rest looks random.
@@ -939,7 +980,9 @@ def hunt(frames, max_groups=400, sample_per_group=200,
         fragments = {}
         fragment_frame = {}
         text_fragments = {}
-        for fr in group:
+        _known_proto = proto in _known_encrypted or \
+            proto in _known_readable
+        for fr in ([] if _known_proto else group):
             m = re.match(rb"(?:part|frag|chunk)?\s*(\d{1,3})\s*/\s*(\d{1,3})[:\s]",
                          fr.payload, re.I)
             if m and int(m.group(1)) <= int(m.group(2)) <= 512:
@@ -948,7 +991,7 @@ def hunt(frames, max_groups=400, sample_per_group=200,
         if len(text_fragments) >= 3:
             fragments = {i: body for i, (body, _fr) in text_fragments.items()}
             fragment_frame = {i: fr for i, (_b, fr) in text_fragments.items()}
-        else:
+        elif not _known_proto:
             for pos in range(0, 9):
                 candidate = {}
                 prefixes = Counter(fr.payload[:pos] for fr in group

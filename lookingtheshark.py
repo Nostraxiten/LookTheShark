@@ -177,6 +177,21 @@ def run_analysis(
             progress.print("  [bold red][FAIL] The capture could not be analysed. No empty report will be generated.[/]")
             return [], {}
 
+        if normalize_presentation(
+                config.get("presentation", "new")) == "simplified":
+            # User/teacher version: few, simplified data only. The
+            # technical modules and their noise do not run; the
+            # full-data Markdown still keeps everything the story
+            # engine derived.
+            shared = config.get("shared_capture")
+            capture_info = {"name": os.path.basename(pcap_path),
+                            "packets": len(shared.packets) if shared else "?",
+                            "duration": "Unknown", "path": pcap_path,
+                            "synthetic_assessment": config.get("synthetic_assessment")}
+            config["capture_info"] = capture_info
+            config["findings_raw"] = raw_findings() or list(all_findings)
+            return all_findings, capture_info
+
         packets = load_capture(pcap_path, console, progress, parse_task)
         if not packets:
             progress.print("  [bold yellow][!] Limited mode: tshark not found. "
@@ -341,12 +356,15 @@ def main():
                         help="Extract files by number (e.g. 1,3 or 2-4) or all")
     parser.add_argument("--extract-dir", default="looktheshark_extracted",
                         help="Folder for extracted files (nothing is executed)")
-    parser.add_argument("--presentation", choices=["new", "legacy"],
+    parser.add_argument("--presentation",
+                        choices=["new", "legacy", "simplified"],
                         default=None,
-                        help="How to present the analysis: new (summary "
-                             "first, story by device; default) or legacy "
-                             "(old separated sections). Interactive mode "
-                             "asks before the scan")
+                        help="How to present the analysis: new (super "
+                             "tech, everything; default), legacy "
+                             "(ordered sections, less noise) or "
+                             "simplified (for users/teachers; this "
+                             "version gives few, simplified data). "
+                             "Interactive mode asks before the scan")
     parser.add_argument("--no-full-report", action="store_true",
                         help="Do not generate the full-data Markdown "
                              "(100%% of the data, repeats included); "
@@ -478,15 +496,18 @@ def main():
     except Exception as e:
         files = []
         console.print(f"  [dim]Could not look for extractable files: {e}[/]")
-    if files or args.list_files:
+    _simplified = normalize_presentation(
+        config.get("presentation", "new")) == "simplified"
+    if (files and not _simplified) or args.list_files:
         console.print(SEPARATOR)
         for line in render_files(
                 modules.extractable.format_list(files),
-                config.get("presentation", "new"),
+                "new" if args.list_files else config.get("presentation", "new"),
                 display_width(console)):
             console.print("  " + line.replace("[", "(").replace("]", ")"))
     selection = args.extract_files
-    if files and selection is None and console.is_terminal and sys.stdin.isatty():
+    if files and selection is None and not _simplified and \
+            console.is_terminal and sys.stdin.isatty():
         from rich.prompt import Prompt
         answer = Prompt.ask("  Numbers to extract (e.g. 1,3 / all / Enter for none)",
                             console=console, default="")
