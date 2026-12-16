@@ -8,6 +8,7 @@ replaces a full pyshark dissection of every packet.
 """
 
 import os
+import shutil
 import subprocess
 import time
 from collections import Counter
@@ -196,6 +197,8 @@ def tshark_packets(path):
     Raises RuntimeError if tshark is missing or cannot read the capture.
     """
     from datetime import datetime, timezone
+    if shutil.which("tshark") is None:
+        raise RuntimeError("tshark not found (limited mode)")
     cmd = ["tshark", "-r", str(path), "-T", "fields",
            "-E", "separator=\t", "-E", "occurrence=f"]
     for field, _, _ in _FIELDS:

@@ -1,0 +1,8 @@
+# Full install for systems with tshark (Wireshark) available.
+# pyshark pulls lxml, which needs libxml2/libxslt to build on Termux,
+# so it stays out of the core requirements on purpose.
+-r requirements.txt
+pyshark>=0.6
+python-magic-bin>=0.4.14;sys_platform=='win32'
+python-magic>=0.4.27;sys_platform!='win32'
+geoip2>=4.8.0

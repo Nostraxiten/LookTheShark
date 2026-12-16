@@ -119,7 +119,26 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-tshark (Wireshark) is recommended and used as background evidence when present; without it, the story engine still runs on the native reader and Scapy.
+tshark (Wireshark) is recommended for better precision and used as background evidence when present, but it is not required. Without it, Looktheshark runs in limited mode: the story, synthetic check, covert hunt, flag candidates, extractable files from the built-in engine and the full-data Markdown still run on the native reader and Scapy; tshark-backed modules are skipped with a clear notice, never silently.
+
+### Termux (Android)
+
+Termux has no tshark, and pyshark pulls lxml, which does not build there. The core `requirements.txt` therefore stays lightweight (rich, scapy, jinja2) and installs cleanly:
+
+```bash
+pkg install python git
+git clone https://github.com/Nostraxiten/LookTheShark.git
+cd LookTheShark
+./install.sh
+source .venv/bin/activate
+python lookingtheshark.py --file capture.pcap --deep --mitre
+```
+
+The installer detects Termux and explains the limited mode. On systems where tshark exists, optional extras (pyshark, geoip2, python-magic) live in `requirements-full.txt`:
+
+```bash
+pip install -r requirements-full.txt
+```
 
 ## Usage
 
@@ -171,7 +190,8 @@ python lookingtheshark.py --file capture.pcap --extract-files 1,3
 LookTheShark/
 ├── lookingtheshark.py        # Main entrypoint and CLI
 ├── install.sh                # Installer: checks Python, creates .venv
-├── requirements.txt
+├── requirements.txt          # Lightweight core (Termux friendly)
+├── requirements-full.txt     # Optional extras: pyshark, geoip2, python-magic
 ├── modules/
 │   ├── frames.py             # Native frame reader, payload retention
 │   ├── capture.py            # Single shared capture read
