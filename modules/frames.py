@@ -464,7 +464,11 @@ def frame_from_scapy(pkt):
     if UDP in pkt:
         frame.udp_sport, frame.udp_dport = pkt[UDP].sport, pkt[UDP].dport
         if Raw in pkt:
-            frame.payload_len = len(bytes(pkt[Raw].load))
+            frame.payload = bytes(pkt[Raw].load)
+            frame.payload_len = len(frame.payload)
+    if frame.tcp_sport < 0 and frame.udp_sport < 0 and Raw in pkt:
+        frame.payload = bytes(pkt[Raw].load)
+        frame.payload_len = len(frame.payload)
     if ICMP in pkt:
         frame.icmp_type = pkt[ICMP].type
     if DHCP in pkt:

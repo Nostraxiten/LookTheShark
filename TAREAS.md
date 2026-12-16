@@ -215,3 +215,22 @@ El pcap de Wally, con sus 3 correos, es el caso de alimentación y regresión.
   puerto 20 dependen de tshark; DNS spoofing no dice cual respuesta es la
   legitima sin MAC del servidor; resumen clasifica por patrones de la
   historia, no por veredicto externo.
+
+Cobertura de protocolos 2026-12-16: `modules/protocol_story.py` traduce
+cada familia de la lista (Kerberos, LDAP/LDAPS, RADIUS, TACACS+, correo
+cifrado, HTTP/2, WebSocket, gRPC, TLS con SNI, QUIC/HTTP3, SSH banner,
+IPsec, SMB2/3, NFS/RPC, MySQL, PostgreSQL, Redis, MongoDB, NTP, SNMP
+community, Syslog, MQTT topic, CoAP, AMQP, Modbus, DNP3, OPC UA, BACnet,
+BGP, OSPF, VRRP, SIP, RTP/RTCP contados, STUN, GRE/VXLAN/Geneve VNI,
+WireGuard, OpenVPN) y la historia añade sección PROTOCOL COVERAGE:
+cada protocolo presente con paquetes, equipos, estado readable/
+encrypted/counted y ejemplo. Cifrado contado como cifrado sin inventar.
+Lo desconocido se cuenta por puerto/protocolo en PRESENT BUT NOT
+TRANSLATED. Agregación umbral 10; rutina TLS/NTP masiva solo en
+cobertura, no como acción por equipo. Megabench: 63 protocolos en
+cobertura, flag intacta, 106 s completo; lab 100k: 45 protocolos, flag
+intacta, 39 s; Wally intacto 3 s. Tests 86/86. Limitación honesta:
+parsers best-effort por puerto/firma; fixtures sintéticos malformados se
+nombran con la evidencia legible que traigan, sin afirmar estado de
+protocolo completo; RTP por forma en puertos dinámicos; interior de
+túneles contado, no re-narrado.

@@ -192,6 +192,8 @@ def analyze_packets(packets):
     dhcp_servers = defaultdict(dict)  # xid -> {mac: (ip, time, msg_type)}
     # What the engine does not translate is counted, never silently dropped.
     untranslated = Counter()
+    proto_events = []  # (when, mac, src, dst, proto, status, detail, client)
+    coverage = {}      # proto -> [packets, status, examples, devices]
     # Anomalous-text hunt: readable text where it does not belong
     # (rare/unknown protocol, isolated packet, flag-shaped token).
     anomaly_candidates = []
@@ -208,8 +210,11 @@ def analyze_packets(packets):
             dev.ips[fr.ip_src] += 1
             dev.first_seen = when if dev.first_seen is None else min(dev.first_seen, when)
             dev.last_seen = when if dev.last_seen is None else max(dev.last_seen, when)
-        elif fr.ip6_src:
-            untranslated[f"IPv6 (next header {fr.ip6_next})"] += 1
+        elif fr.ip6_src and src_mac and src_mac != "ff:ff:ff:ff:ff:ff":
+            dev = device(src_mac)
+            dev.ips[fr.ip6_src] += 1
+            dev.first_seen = when if dev.first_seen is None else min(dev.first_seen, when)
+            dev.last_seen = when if dev.last_seen is None else max(dev.last_seen, when)
         elif fr.eth_type not in (0x0800, 0x0806) and fr.eth_type:
             untranslated[f"ethertype 0x{fr.eth_type:04x}"] += 1
 
@@ -304,6 +309,33 @@ def analyze_packets(packets):
                          fr.ip_dst or fr.ip6_dst,
                          _clean(_decode(text_hit.group(0)[:160])).strip(),
                          "readable sentence in a non-cleartext protocol"))
+
+        # ── Protocol families: translated, encrypted-counted, or named
+        # as not translated. Nothing known stays silent. ──
+        from modules.protocol_story import classify as _classify
+        info = _classify(fr)
+        src_ip = fr.ip_src or fr.ip6_src
+        dst_ip = fr.ip_dst or fr.ip6_dst
+        if info and src_ip:
+            cov = coverage.setdefault(info["proto"], [0, info["status"], set(), set()])
+            cov[0] += 1
+            if info["detail"]:
+                cov[2].add(info["detail"])
+            if src_mac:
+                cov[3].add(src_mac)
+            if fr.payload_len or fr.tcp_flags & 0x02:
+                proto_events.append((when, src_mac, src_ip, dst_ip, info["proto"],
+                                     info["status"], info["detail"], info["client"]))
+        elif src_ip and (fr.tcp_sport >= 0 or fr.udp_sport >= 0) and fr.payload_len:
+            sport = fr.tcp_sport if fr.tcp_sport >= 0 else fr.udp_sport
+            dport = fr.tcp_dport if fr.tcp_sport >= 0 else fr.udp_dport
+            kind = "TCP" if fr.tcp_sport >= 0 else "UDP"
+            low = min(sport, dport)
+            label = f"{kind} port {low}" if low <= 1024 else f"{kind} ephemeral ports"
+            untranslated[label] += 1
+        elif src_ip and fr.ip_proto >= 0 and fr.tcp_sport < 0 and fr.udp_sport < 0 \
+                and fr.icmp_type < 0:
+            untranslated[f"IP protocol {fr.ip_proto}"] += 1
 
     findings = []
     mails = []
@@ -700,12 +732,73 @@ def analyze_packets(packets):
                          f"vendor class {dev.vendor_class or 'no data'}; MAC {dev.mac}",
                 pattern="identity_mismatch"))
 
+    # ── Protocol family actions, aggregated with the threshold of 10 ──
+    _existing = {"DNS", "DHCP", "mDNS", "LLMNR", "NBNS", "SNMP", "SNMP trap", "ICMP"}
+    grouped = {}
+    for when, mac, src, dst, proto, status, detail, client in proto_events:
+        if proto in _existing or not mac:
+            continue
+        key = (mac, proto, dst if client else src, detail, status, client)
+        g = grouped.setdefault(key, [0, when])
+        g[0] += 1
+        g[1] = min(g[1], when)
+    by_device_proto = defaultdict(list)
+    for (mac, proto, peer, detail, status, client), (count, when) in grouped.items():
+        by_device_proto[(mac, proto)].append((when, peer, detail, status, client, count))
+    for (mac, proto), items in sorted(by_device_proto.items()):
+        # Routine encrypted/NTP traffic is told once in PROTOCOL
+        # COVERAGE, not repeated as an action on every device.
+        proto_total = coverage.get(proto, [0])[0]
+        notable_encrypted = proto in ("SSH/SFTP", "TACACS+", "WireGuard",
+                                      "OpenVPN", "IPsec ESP", "IKE/IPsec")
+        if proto == "NTP" and proto_total > 20:
+            continue
+        if items[0][3] == "encrypted" and proto_total > 20 and not notable_encrypted:
+            continue
+        dev = device(mac)
+        items.sort()
+        total = sum(i[5] for i in items)
+        shown = items if len(items) <= 10 else items[:3]
+        for when, peer, detail, status, client, count in shown:
+            direction = f"to {peer}" if client else f"from {peer}"
+            suffix = f" (x{count}, aggregated)" if count > 10 else \
+                (f" (x{count})" if count > 1 else "")
+            phrase = f"{proto} {direction}"
+            if detail:
+                phrase += f": {detail}"
+            elif status == "encrypted":
+                phrase += ": encrypted, content not readable"
+            dev.add_action(when, phrase + suffix,
+                           Confidence.HIGH if status == "readable" else Confidence.MEDIUM)
+        if len(items) > 10:
+            rest = total - sum(i[5] for i in shown)
+            dev.add_action(items[0][0],
+                f"{proto}: and {rest} more packets in {len(items) - 3} other "
+                "exchanges, aggregated so the story stays readable (threshold 10)",
+                Confidence.MEDIUM)
+        # Cleartext credential/query exposure is a finding, once per device+proto.
+        exposed = [i for i in items if any(w in i[2].lower() for w in
+                   ("cleartext query", "cleartext command", "community public",
+                    "community private", "password"))]
+        if exposed and proto in ("LDAP", "Redis", "MySQL", "PostgreSQL",
+                                 "MQTT", "SNMP", "CLDAP"):
+            findings.append(Finding(
+                title=f"Cleartext {proto} exposure: {dev.label()}",
+                description=f"{proto} traffic readable in the capture: "
+                            f"{exposed[0][2]}. Anyone capturing the traffic "
+                            "reads it as-is.",
+                severity="medium", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"{dev.ip} {proto} x{total}",
+                pattern="cleartext_protocol_exposure",
+                timestamp=_ts(exposed[0][0])))
+
     # ── Blacklist summary first: one line per device ──
     interesting = [d for d in devices.values() if d.actions or d.contradictions or d.name]
     danger_words = ("spoofing", "exfiltrates", "cleartext credentials",
                     "reconnaissance", "contradictory DNS")
     suspect_words = ("possible", "beaconing", "bulk", "rogue", "failed login",
-                     "cleartext Telnet", "cleartext password")
+                     "cleartext Telnet", "cleartext password", "cleartext query",
+                     "cleartext command", "community public", "SMB1")
 
     def level_and_phrase(dev):
         texts = [a[1] for a in sorted(dev.actions)]
@@ -828,12 +921,30 @@ def analyze_packets(packets):
             lines.append(f"  ... and {len(anomalies) - 25} more, aggregated")
         lines.append("")
 
+    if coverage:
+        lines.append("PROTOCOL COVERAGE")
+        lines.append("Every known protocol family present, and how far the "
+                     "story could read it. Encrypted means counted and "
+                     "named, never invented:")
+        for proto, (count, status, examples, macs) in sorted(
+                coverage.items(), key=lambda kv: -kv[1][0]):
+            example = sorted(examples)[0] if examples else ""
+            if len(example) > 110:
+                example = example[:107].rstrip() + "..."
+            lines.append(f"  {proto}: {count} packets, {len(macs)} device(s), "
+                         f"{status}" + (f" - e.g. {example}" if example else ""))
+        lines.append("")
+
     if untranslated:
         lines.append("PRESENT BUT NOT TRANSLATED BY THE STORY ENGINE")
         lines.append("Counted so nothing is silently ignored; the module "
                      "evidence below may still describe it:")
         for what, count in untranslated.most_common(12):
             lines.append(f"  {what}: {count} packets")
+        if len(untranslated) > 12:
+            rest = sum(c for _, c in untranslated.most_common()[12:])
+            lines.append(f"  and {len(untranslated) - 12} more kinds "
+                         f"({rest} packets), aggregated")
         lines.append("")
 
     story_text = "\n".join(lines).strip() + "\n"
