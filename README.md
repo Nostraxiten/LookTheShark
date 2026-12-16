@@ -1,4 +1,4 @@
-# LookingTheShark
+# LookTheShark
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
