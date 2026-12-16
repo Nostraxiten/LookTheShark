@@ -1,5 +1,36 @@
 # Tareas LookTheShark
 
+Velocidad 2026-12-16 (megabench 500k no terminaba en >10 min): perfilado
+snort_0 191k = lectura Scapy 56 s, tshark fields 22,5 s, historia 11 s,
+sintético 10 s, export tshark duplicado ~13 s. Arreglo: lector nativo
+`modules/frames.py` (struct, solo cabeceras que se leen, payload retenido,
+protocolos desconocidos contados y con bytes, fallback Scapy en linktypes
+exóticos), historia/sintético/extractables sobre frames, tshark en
+streaming con slots, export de objetos compartido con caché y salto de
+protocolos ausentes. Resultado: lectura snort_0 56 -> 3,5 s, historia
+11 -> 0,6 s, sintético 10 -> 0,4 s, tshark 22,5 -> 13,7 s; completo
+snort_0 31 s pared, lab 100k 33 s. Hipótesis de Nox (atasco en protocolos
+desconocidos): descartada como causa principal, era disección Scapy
+lineal; pero sí había silencio ante lo no traducido, ahora se cuenta
+(PRESENT BUT NOT TRANSLATED) y hay caza de texto anómalo en zonas
+horribles (token tipo flag, palabra sensible, frase legible en protocolo
+raro/aislado): encontró la flag de la 100k en extensión NTP UDP/123.
+Megabench 500k completo tras el arreglo: 104 s pared, 688 líneas,
+sintético 65/100, y la caza anómala enseñó la flag escondida en un
+paquete IPv6 aislado (next-header 135). Lab 100k: 33 s, 567 líneas,
+sintético 35/100, flag en extensión NTP. Wally intacto: 4 s, 100/100.
+Pendiente velocidad: tshark fields sigue mandando en capturas grandes
+(disección C ~9 s/191k + campos); valorar campos solo de paquetes
+relevantes sin perder evidencia.
+
+Mega pcap de GPT: 500k paquetes con todos los protocolos 2015-2030
+(Kerberos, LDAP/LDAPS, RADIUS, TACACS+, correo, HTTP/1.1-3, WebSocket,
+gRPC, TLS 1.2/1.3, QUIC, SSH, IPsec, SMB2/3, NFS, FTP, SFTP, MySQL,
+PostgreSQL, Redis, MongoDB, DNS, DHCP, NTP, SNMP, Syslog, MQTT, CoAP,
+AMQP, Modbus, DNP3, OPC UA, BACnet, BGP, OSPF, VRRP, SIP, RTP/RTCP, STUN,
+GRE, VXLAN, Geneve, WireGuard, OpenVPN) y una flag súper escondida que
+nadie debe revelar: será LookTheShark quien se la diga a Nox.
+
 Corpus extra: GPT genera 5 pcaps famosos hiperrealistas con Scapy y Nox
 descargó uno real de esos 5. Prueba: si LookTheShark distingue cuál es
 sintético y cuál real, y si entiende la referencia de cada caso.

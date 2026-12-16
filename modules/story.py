@@ -163,8 +163,9 @@ def analyze(pcap_path):
 
 def analyze_packets(packets):
     """Story over an already-read packet list (shared single read)."""
-    from scapy.all import Ether, IP, TCP, UDP, ARP, Raw, DHCP, BOOTP, DNS, DNSQR, ICMP
+    from modules.frames import iter_frames
 
+    packets = list(packets)
     if not packets:
         raise ValueError("capture contains no packets")
 
@@ -189,20 +190,32 @@ def analyze_packets(packets):
     dns_questions = {}       # (client, server, id, qname) -> time
     dns_answers = defaultdict(list)  # key -> [(time, mac, server, answers, ttl)]
     dhcp_servers = defaultdict(dict)  # xid -> {mac: (ip, time, msg_type)}
+    # What the engine does not translate is counted, never silently dropped.
+    untranslated = Counter()
+    # Anomalous-text hunt: readable text where it does not belong
+    # (rare/unknown protocol, isolated packet, flag-shaped token).
+    anomaly_candidates = []
+    proto_counts = Counter()
+    _flag_re = re.compile(rb"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]{3,120}\}")
+    _keyword_re = re.compile(rb"(?i)flag|secret|hidden|credential|private[_ ]key")
+    _text_re = re.compile(rb"[ -~]{24,}")
 
-    for pkt in packets:
-        when = float(pkt.time)
-        eth = pkt[Ether] if Ether in pkt else None
-        src_mac = eth.src.lower() if eth else ""
-        if IP in pkt and src_mac and src_mac != "ff:ff:ff:ff:ff:ff":
+    for fr in iter_frames(packets):
+        when = fr.time
+        src_mac = fr.eth_src
+        if fr.ip_src and src_mac and src_mac != "ff:ff:ff:ff:ff:ff":
             dev = device(src_mac)
-            dev.ips[pkt[IP].src] += 1
+            dev.ips[fr.ip_src] += 1
             dev.first_seen = when if dev.first_seen is None else min(dev.first_seen, when)
             dev.last_seen = when if dev.last_seen is None else max(dev.last_seen, when)
+        elif fr.ip6_src:
+            untranslated[f"IPv6 (next header {fr.ip6_next})"] += 1
+        elif fr.eth_type not in (0x0800, 0x0806) and fr.eth_type:
+            untranslated[f"ethertype 0x{fr.eth_type:04x}"] += 1
 
-        if DHCP in pkt and src_mac:
+        if fr.dhcp_opts is not None and src_mac:
             dev = device(src_mac)
-            opts = _dhcp_options(pkt, DHCP)
+            opts = fr.dhcp_opts
             hostname = opts.get("hostname")
             if hostname:
                 name = _decode(hostname) if isinstance(hostname, bytes) else str(hostname)
@@ -210,76 +223,87 @@ def analyze_packets(packets):
             vc = opts.get("vendor_class_id")
             if vc:
                 dev.vendor_class = _decode(vc) if isinstance(vc, bytes) else str(vc)
-            if opts.get("message-type") in (2, 5) and BOOTP in pkt:
-                dhcp_servers[pkt[BOOTP].xid][src_mac] = (
-                    pkt[IP].src if IP in pkt else "?", when, opts.get("message-type"))
-            if opts.get("message-type") == 3 and BOOTP in pkt and not any("DHCP" in a[1] for a in dev.actions):
+            if opts.get("message-type") in (2, 5):
+                dhcp_servers[fr.dhcp_xid][src_mac] = (
+                    fr.ip_src or "?", when, opts.get("message-type"))
+            if opts.get("message-type") == 3 and not any("DHCP" in a[1] for a in dev.actions):
                 dev.add_action(when, "requests/obtains an address via DHCP"
                                + (f" announcing itself as {dev.name}" if dev.name else ""))
 
-        if ARP in pkt and pkt[ARP].op in (1, 2):  # request or reply: sender claim
-            dev = device(pkt[ARP].hwsrc)
-            dev.arp_claims[pkt[ARP].psrc] += 1
-            arp_owners[pkt[ARP].psrc][pkt[ARP].hwsrc.lower()] += 1
+        if fr.arp_op in (1, 2):  # request or reply: sender claim
+            dev = device(fr.arp_hwsrc)
+            dev.arp_claims[fr.arp_psrc] += 1
+            arp_owners[fr.arp_psrc][fr.arp_hwsrc.lower()] += 1
 
-        if IP in pkt and TCP in pkt:
-            tcp = pkt[TCP]
-            if tcp.flags & 0x02 and not (tcp.flags & 0x10) and src_mac:  # SYN, no ACK
+        if fr.ip_src and fr.tcp_sport >= 0:
+            if fr.tcp_flags & 0x02 and not (fr.tcp_flags & 0x10) and src_mac:
                 dev = device(src_mac)
-                dev.syn_events.append((when, pkt[IP].dst, tcp.dport))
-                dev.syn_targets[pkt[IP].dst] += 1
-                dev.syn_ports[tcp.dport] += 1
-            if Raw in pkt and tcp.dport == 443 and src_mac:
-                tls_events[(src_mac, pkt[IP].src, pkt[IP].dst)].append(when)
-            if Raw in pkt and (tcp.sport in CLEARTEXT_PORTS or tcp.dport in CLEARTEXT_PORTS):
-                key = tuple(sorted([(pkt[IP].src, tcp.sport), (pkt[IP].dst, tcp.dport)]))
+                dev.syn_events.append((when, fr.ip_dst, fr.tcp_dport))
+                dev.syn_targets[fr.ip_dst] += 1
+                dev.syn_ports[fr.tcp_dport] += 1
+            if fr.payload_len and fr.tcp_dport == 443 and src_mac:
+                tls_events[(src_mac, fr.ip_src, fr.ip_dst)].append(when)
+            if fr.payload and (fr.tcp_sport in CLEARTEXT_PORTS
+                               or fr.tcp_dport in CLEARTEXT_PORTS):
+                key = tuple(sorted([(fr.ip_src, fr.tcp_sport),
+                                    (fr.ip_dst, fr.tcp_dport)]))
                 streams[key].append({
-                    "time": when, "src": pkt[IP].src, "sport": tcp.sport,
-                    "dst": pkt[IP].dst, "dport": tcp.dport,
-                    "mac": src_mac, "data": bytes(pkt[Raw].load),
+                    "time": when, "src": fr.ip_src, "sport": fr.tcp_sport,
+                    "dst": fr.ip_dst, "dport": fr.tcp_dport,
+                    "mac": src_mac, "data": fr.payload,
                 })
 
-        if IP in pkt and UDP in pkt:
-            udp = pkt[UDP]
-            if udp.dport == 53 and DNS in pkt and pkt[DNS].qd is not None and src_mac:
-                try:
-                    qname = pkt[DNS].qd.qname.decode("utf-8", errors="replace").rstrip(".")
-                except Exception:
-                    qname = ""
-                if qname:
-                    dns_by_device[src_mac].append((when, qname, pkt[IP].dst))
-                    dns_questions[(pkt[IP].src, pkt[IP].dst, pkt[DNS].id, qname.lower())] = when
-            if udp.sport == 53 and DNS in pkt and pkt[DNS].qr == 1 and src_mac:
-                try:
-                    qname = pkt[DNS].qd.qname.decode("utf-8", errors="replace").rstrip(".")
-                except Exception:
-                    qname = ""
-                answers = []
-                try:
-                    an = pkt[DNS].an
-                    records = an if isinstance(an, (list, tuple)) else [an]
-                    for rr in records:
-                        if rr is not None and hasattr(rr, "rdata"):
-                            answers.append(str(rr.rdata))
-                except Exception:
-                    pass
-                if qname:
-                    key = (pkt[IP].dst, pkt[IP].src, pkt[DNS].id, qname.lower())
-                    dns_answers[key].append((when, src_mac, pkt[IP].src,
-                                             tuple(sorted(answers)), pkt[IP].ttl))
-            if udp.dport == 161 and src_mac:
-                device(src_mac).snmp_targets[pkt[IP].dst] += 1
-            # mDNS / LLMNR / NBNS names, best-effort from DNS-format payloads
-            if udp.dport in (5353, 5355, 137) and DNS in pkt and src_mac:
-                try:
-                    qname = pkt[DNS].qd.qname.decode("utf-8", errors="replace").rstrip(".")
-                    if qname and not qname.startswith("_"):
-                        device(src_mac).names.setdefault(qname, f"UDP port {udp.dport}")
-                except Exception:
-                    pass
+        if fr.ip_src and fr.udp_sport >= 0:
+            if fr.udp_dport == 53 and fr.dns_qname and src_mac:
+                dns_by_device[src_mac].append((when, fr.dns_qname, fr.ip_dst))
+                dns_questions[(fr.ip_src, fr.ip_dst, fr.dns_id,
+                               fr.dns_qname.lower())] = when
+            if fr.udp_sport == 53 and fr.dns_qr == 1 and fr.dns_qname and src_mac:
+                key = (fr.ip_dst, fr.ip_src, fr.dns_id, fr.dns_qname.lower())
+                dns_answers[key].append((when, src_mac, fr.ip_src,
+                                         fr.dns_answers, fr.ip_ttl))
+            if fr.udp_dport == 161 and src_mac:
+                device(src_mac).snmp_targets[fr.ip_dst] += 1
+            if fr.udp_dport in (5353, 5355, 137) and fr.dns_qname and src_mac:
+                qname = fr.dns_qname
+                if qname and not qname.startswith("_"):
+                    device(src_mac).names.setdefault(qname, f"UDP port {fr.udp_dport}")
 
-        if IP in pkt and ICMP in pkt and pkt[ICMP].type == 8 and src_mac:
-            device(src_mac).icmp_targets[pkt[IP].dst] += 1
+        if fr.ip_src and fr.icmp_type == 8 and src_mac:
+            device(src_mac).icmp_targets[fr.ip_dst] += 1
+
+        if fr.tcp_sport >= 0:
+            proto_key = f"TCP/{min(fr.tcp_sport, fr.tcp_dport)}"
+        elif fr.udp_sport >= 0:
+            proto_key = f"UDP/{min(fr.udp_sport, fr.udp_dport)}"
+        elif fr.ip6_src:
+            proto_key = f"IPv6 next-header {fr.ip6_next}"
+        elif fr.ip_src:
+            proto_key = f"IP protocol {fr.ip_proto}"
+        else:
+            proto_key = f"ethertype 0x{fr.eth_type:04x}"
+        proto_counts[proto_key] += 1
+        if fr.payload and len(fr.payload) >= 8:
+            hit = _flag_re.search(fr.payload)
+            cleartext = proto_key in ("TCP/80", "TCP/25", "TCP/21", "TCP/23",
+                                      "TCP/110", "TCP/143", "TCP/443")
+            keyword = None if hit or cleartext else _keyword_re.search(fr.payload)
+            if hit or keyword:
+                start = max(0, (hit or keyword).start() - 24)
+                snippet = _clean(_decode(fr.payload[start:start + 160]))
+                anomaly_candidates.append(
+                    (when, proto_key, src_mac, fr.ip_src or fr.ip6_src,
+                     fr.ip_dst or fr.ip6_dst, snippet.strip(),
+                     "flag-shaped token" if hit else "sensitive keyword"))
+            elif proto_key not in ("TCP/80", "TCP/25", "TCP/21", "TCP/23",
+                                   "TCP/110", "TCP/143", "TCP/443"):
+                text_hit = _text_re.search(fr.payload)
+                if text_hit and b" " in text_hit.group(0):
+                    anomaly_candidates.append(
+                        (when, proto_key, src_mac, fr.ip_src or fr.ip6_src,
+                         fr.ip_dst or fr.ip6_dst,
+                         _clean(_decode(text_hit.group(0)[:160])).strip(),
+                         "readable sentence in a non-cleartext protocol"))
 
     findings = []
     mails = []
@@ -581,10 +605,18 @@ def analyze_packets(packets):
     # ── Per-device behaviour: scans, ARP claims, monitoring ──
     for dev in devices.values():
         burst = []
-        for i, (t0, _, _) in enumerate(dev.syn_events):
-            window = [e for e in dev.syn_events[i:] if e[0] - t0 <= 120]
-            if len({(e[1], e[2]) for e in window}) >= 12 and len({e[2] for e in window}) >= 8:
+        events = sorted(dev.syn_events)
+        right = 0
+        for i, (t0, _, _) in enumerate(events):
+            right = max(right, i)
+            while right < len(events) and events[right][0] - t0 <= 120:
+                right += 1
+            window = events[i:right]
+            if len(window) >= 12 and len({(e[1], e[2]) for e in window}) >= 12 \
+                    and len({e[2] for e in window}) >= 8:
                 burst = window
+                break
+            if right - i < 12 and right >= len(events):
                 break
         if burst:
             when = burst[0][0]
@@ -694,13 +726,23 @@ def analyze_packets(packets):
                                    [level_and_phrase(d)[0]], d.first_seen or 0))
     lines = ["SUMMARY - DEVICES TO WATCH",
              "One line per device. Full detail, aggregated without duplicates, follows."]
+    normal_shown = 0
+    normal_hidden = 0
     for dev in ranked:
         level, phrase = level_and_phrase(dev)
+        if level == "NORMAL" and len(ranked) > 60:
+            normal_shown += 1
+            if normal_shown > 10:
+                normal_hidden += 1
+                continue
         phrase = phrase.split(";")[0].strip()
         if len(phrase) > 140:
             phrase = phrase[:137].rstrip() + "..."
         lines.append(f"[{level}] supposed {dev.name or 'unnamed'} "
                      f"({dev.ip}, MAC {dev.mac}): {phrase}")
+    if normal_hidden:
+        lines.append(f"[NORMAL] and {normal_hidden} more devices with nothing "
+                     "notable, aggregated so the summary stays readable")
     lines.append("")
 
     # ── Render story ──
@@ -710,7 +752,15 @@ def analyze_packets(packets):
     lines.append("")
     interesting = [d for d in devices.values() if d.actions or d.contradictions or d.name]
     interesting.sort(key=lambda d: (0 if d.contradictions else 1, d.first_seen or 0))
+    story_hidden = 0
+    normal_story_shown = 0
     for dev in interesting:
+        if not dev.contradictions and level_and_phrase(dev)[0] == "NORMAL" \
+                and len(interesting) > 60:
+            normal_story_shown += 1
+            if normal_story_shown > 25:
+                story_hidden += 1
+                continue
         lines.append(f"This device, supposed {dev.name or 'unnamed'} "
                      f"({dev.ip}, MAC {dev.mac}):")
         if dev.vendor_class:
@@ -724,6 +774,11 @@ def analyze_packets(packets):
             lines.append(f"  ... and {len(actions) - 40} more actions by the same device, "
                          "summarised so the story stays readable")
         lines.append("")
+    if story_hidden:
+        lines.append(f"... and {story_hidden} more normal devices, aggregated "
+                     "so the story stays readable. Dangerous and suspicious "
+                     "devices are never aggregated away.")
+        lines.append("")
 
     if mails:
         lines.append("EMAILS READ IN CLEARTEXT")
@@ -735,6 +790,51 @@ def analyze_packets(packets):
             if mail["body"]:
                 lines.append(f"  Body: {mail['body']}")
             lines.append("")
+
+    anomalies = []
+    seen_anomalies = set()
+    for when, proto_key, mac, src, dst, snippet, why in anomaly_candidates:
+        rare = proto_counts[proto_key] <= 3
+        if why == "readable sentence in a non-cleartext protocol" and not rare:
+            continue
+        sig = (proto_key, snippet)
+        if sig in seen_anomalies:
+            continue
+        seen_anomalies.add(sig)
+        anomalies.append((when, proto_key, mac, src, dst, snippet, why, rare))
+    anomalies.sort(key=lambda a: (0 if a[6] == "flag-shaped token" else 1, a[0]))
+    for when, proto_key, mac, src, dst, snippet, why, rare in anomalies[:25]:
+        findings.append(Finding(
+            title=f"Anomalous text in {proto_key}: {snippet[:80]}",
+            description=f"Readable text where it does not belong ({why}"
+                        + (", isolated/rare protocol in this capture" if rare else "")
+                        + f"): \"{snippet}\"",
+            severity="high" if why == "flag-shaped token" else "medium",
+            confidence=Confidence.MEDIUM, module=MODULE_ID,
+            evidence=f"{_ts(when)} {src} (MAC {mac}) -> {dst} via {proto_key}",
+            pattern="anomalous_text", timestamp=_ts(when),
+            interpretation="Hidden data | readable text in a protocol/zone "
+                           "nobody reads | debug string, vendor extension, "
+                           "legitimate text field"))
+    if anomalies:
+        lines.append("ANOMALOUS TEXT IN UNEXPECTED PLACES")
+        lines.append("Readable text in rare protocols, isolated packets or "
+                     "flag-shaped tokens. Shown verbatim; judge it, do not "
+                     "assume it:")
+        for when, proto_key, mac, src, dst, snippet, why, rare in anomalies[:25]:
+            lines.append(f"  [{_ts(when)}] {proto_key} {src} -> {dst} "
+                         f"({why}{', rare/isolated' if rare else ''}): {snippet}")
+        if len(anomalies) > 25:
+            lines.append(f"  ... and {len(anomalies) - 25} more, aggregated")
+        lines.append("")
+
+    if untranslated:
+        lines.append("PRESENT BUT NOT TRANSLATED BY THE STORY ENGINE")
+        lines.append("Counted so nothing is silently ignored; the module "
+                     "evidence below may still describe it:")
+        for what, count in untranslated.most_common(12):
+            lines.append(f"  {what}: {count} packets")
+        lines.append("")
 
     story_text = "\n".join(lines).strip() + "\n"
     return story_text, findings, devices, mails

@@ -55,16 +55,26 @@ def format_eta(bytes_done, total_bytes, elapsed, packets):
 
 
 def read_once(path, progress_cb=None):
-    """Read the capture once with Scapy, classifying as we go.
+    """Read the capture once, classifying as we go.
 
+    Native frame reader first (struct headers only, no per-packet
+    dissection); Scapy fallback for link types it does not cover, so
+    exotic captures keep working, just slower.
     progress_cb(packets, approx_bytes_done, total_bytes, elapsed) is
     called periodically for an honest ETA bar.
     """
+    from modules.frames import read_frames, UnsupportedCapture
+    try:
+        frames, buckets = read_frames(path, progress_cb=progress_cb)
+        return SharedCapture(path, frames, buckets)
+    except UnsupportedCapture:
+        pass
     from scapy.all import PcapReader, Ether, IP, TCP, UDP, ARP, ICMP
 
     packets = []
     buckets = {"protocol": Counter(), "device": Counter(),
-               "tcp_port": Counter(), "udp_port": Counter()}
+               "tcp_port": Counter(), "udp_port": Counter(),
+               "ethertype": Counter(), "ip_proto": Counter()}
     try:
         total_bytes = os.path.getsize(str(path))
     except OSError:
@@ -143,57 +153,113 @@ _FIELDS = [
 ]
 
 
-def tshark_packets(path):
-    """One tshark fields pass; returns module-ready packet namespaces.
+class _Layer:
+    """Attribute bag for one tshark layer (slots, no per-packet dict)."""
+    __slots__ = ("src", "dst", "ttl", "len", "proto", "srcport", "dstport",
+                 "flags", "window_size_value", "payload", "options",
+                 "options_mss", "options_wscale", "options_sack_perm",
+                 "options_timestamp", "qry_name", "qry_type",
+                 "flags_response", "host", "request_uri", "request_full_uri",
+                 "user_agent", "authorization", "file_data", "request_method",
+                 "request_command", "request_arg", "command_line",
+                 "req_parameter", "request_parameter", "data", "handshake_extensions_server_name",
+                 "handshake_ja3", "handshake_version", "id", "option_dhcp",
+                 "src_proto_ipv4", "src_hw_mac", "key")
 
+
+
+class _TsharkPacket:
+    __slots__ = ("sniff_timestamp", "sniff_time", "highest_layer", "_protocols",
+                 "frame", "eth", "ip", "tcp", "udp", "dns", "http", "ftp",
+                 "smtp", "pop", "telnet", "tls", "dhcp", "arp", "bootp",
+                 "urlencoded_form")
+
+    def __getattr__(self, name):
+        if name == "urlencoded-form":
+            return object.__getattribute__(self, "urlencoded_form")
+        raise AttributeError(name)
+
+
+
+# Layers whose mere presence modules test with hasattr().
+_PRESENCE_LAYERS = {"arp", "bootp", "dhcp", "dns", "ftp", "http", "ip",
+                    "pop", "smtp", "tcp", "telnet", "tls", "udp",
+                    "urlencoded-form"}
+
+
+def tshark_packets(path):
+    """One tshark fields pass; returns module-ready packet objects.
+
+    Streamed line by line instead of capturing one giant string, and
+    packet/layer objects use slots: at 500k packets the namespace
+    construction was a measurable share of the runtime.
     Raises RuntimeError if tshark is missing or cannot read the capture.
     """
+    from datetime import datetime, timezone
     cmd = ["tshark", "-r", str(path), "-T", "fields",
            "-E", "separator=\t", "-E", "occurrence=f"]
     for field, _, _ in _FIELDS:
         cmd += ["-e", field]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0 and not proc.stdout:
-        raise RuntimeError(proc.stderr.strip().splitlines()[-1]
-                           if proc.stderr.strip() else "tshark failed")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
     packets = []
-    for line in proc.stdout.splitlines():
-        values = line.split("\t")
-        if len(values) < len(_FIELDS):
-            values += [""] * (len(_FIELDS) - len(values))
-        pkt = SimpleNamespace()
-        protocols = ""
-        for value, (_, layer, attr) in zip(values, _FIELDS):
-            if attr == "_protocols":
-                protocols = value
-                continue
-            if not value:
-                continue
-            if layer is None:
-                setattr(pkt, attr, value)
-            else:
-                if not hasattr(pkt, layer):
-                    setattr(pkt, layer, SimpleNamespace())
-                setattr(getattr(pkt, layer), attr, value)
-        layers = protocols.split(":") if protocols else []
-        pkt.highest_layer = layers[-1].upper() if layers else "DATA"
-        # Presence of a layer matters to modules even without fields above.
-        for layer in layers:
-            name = layer.replace("-", "_")
-            if not hasattr(pkt, name):
-                setattr(pkt, name, SimpleNamespace())
-        if hasattr(pkt, "tcp") and any(
-                hasattr(pkt.tcp, a) for a in
-                ("options_mss", "options_wscale", "options_sack_perm",
-                 "options_timestamp")):
-            pkt.tcp.options = "present"
-        from datetime import datetime, timezone
-        try:
-            pkt.sniff_time = datetime.fromtimestamp(
-                float(pkt.sniff_timestamp), tz=timezone.utc)
-        except Exception:
-            pkt.sniff_time = None
-        packets.append(pkt)
+    time_cache = {}
+    n_fields = len(_FIELDS)
+    try:
+        for line in proc.stdout:
+            values = line.rstrip("\n").split("\t")
+            if len(values) < n_fields:
+                values += [""] * (n_fields - len(values))
+            pkt = _TsharkPacket()
+            protocols = ""
+            for value, (_, layer, attr) in zip(values, _FIELDS):
+                if not value:
+                    continue
+                if attr == "_protocols":
+                    protocols = value
+                    continue
+                if layer is None:
+                    setattr(pkt, attr, value)
+                else:
+                    layer = layer.replace("-", "_")
+                    obj = getattr(pkt, layer, None)
+                    if obj is None:
+                        obj = _Layer()
+                        setattr(pkt, layer, obj)
+                    setattr(obj, attr, value)
+            layers = protocols.split(":") if protocols else []
+            pkt.highest_layer = layers[-1].upper() if layers else "DATA"
+            pkt._protocols = protocols
+            for layer in layers:
+                if layer in _PRESENCE_LAYERS:
+                    name = layer.replace("-", "_")
+                    if getattr(pkt, name, None) is None:
+                        setattr(pkt, name, _Layer())
+            tcp = getattr(pkt, "tcp", None)
+            if tcp is not None and any(
+                    hasattr(tcp, a) for a in
+                    ("options_mss", "options_wscale", "options_sack_perm",
+                     "options_timestamp")):
+                tcp.options = "present"
+            stamp = getattr(pkt, "sniff_timestamp", "")
+            try:
+                epoch = float(stamp)
+                second = int(epoch)
+                base = time_cache.get(second)
+                if base is None:
+                    base = datetime.fromtimestamp(second, tz=timezone.utc)
+                    if len(time_cache) < 100000:
+                        time_cache[second] = base
+                pkt.sniff_time = base.replace(
+                    microsecond=int((epoch - second) * 1_000_000))
+            except Exception:
+                pkt.sniff_time = None
+            packets.append(pkt)
+    finally:
+        proc.stdout.close()
+    stderr = proc.stderr.read()
+    proc.wait(timeout=600)
     if not packets:
-        raise RuntimeError("tshark returned no packets")
+        raise RuntimeError(stderr.strip().splitlines()[-1]
+                           if stderr.strip() else "tshark returned no packets")
     return packets

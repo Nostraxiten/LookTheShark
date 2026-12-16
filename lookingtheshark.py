@@ -193,6 +193,8 @@ def run_analysis(
         }
 
         config["pcap_path"] = pcap_path  # For extraction
+        if config.get("shared_capture") is not None:
+            config["buckets"] = config["shared_capture"].buckets
         config["capture_info"] = capture_info
 
         progress.print(f"  [bold cyan][~] Capture loaded:[/] {capture_info['name']} ({len(packets)} pkts, {duration})")
@@ -417,7 +419,8 @@ def main():
     try:
         files = modules.extractable.merge(
             modules.extractable.collect(config["shared_capture"].packets),
-            modules.extractable.collect_tshark(pcap_path))
+            modules.extractable.collect_tshark(
+                pcap_path, config["shared_capture"].buckets))
     except Exception as e:
         files = []
         console.print(f"  [dim]Could not look for extractable files: {e}[/]")

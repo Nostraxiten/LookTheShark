@@ -38,9 +38,20 @@ def _signal(name, weight, evidence):
     return {"name": name, "weight": weight, "evidence": evidence}
 
 
+def _ip_checksum_ok(header):
+    if len(header) < 20 or len(header) % 2:
+        return False
+    total = 0
+    for i in range(0, len(header), 2):
+        total += (header[i] << 8) | header[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return total == 0xFFFF
+
+
 def assess_packets(packets):
-    """Assess an iterable of Scapy packets. Returns a plain dict."""
-    from scapy.all import Ether, IP, TCP, UDP, DNS, Raw
+    """Assess frames (or Scapy packets, converted). Returns a plain dict."""
+    from modules.frames import iter_frames
 
     total = 0
     times = []
@@ -60,64 +71,47 @@ def assess_packets(packets):
     zero_checksums = 0
     checksum_sampled = 0
     bad_ip_checksums = 0
+    doc_nets = tuple(str(n.network_address).rsplit(".", 1)[0] + "."
+                     for n in DOCUMENTATION_NETS)
 
-    for pkt in packets:
+    for fr in iter_frames(packets):
         total += 1
-        try:
-            times.append(float(pkt.time))
-        except Exception:
-            pass
-        if Ether in pkt:
-            ethertypes[pkt[Ether].type] += 1
-            src_macs[pkt[Ether].src.lower()] += 1
-        if IP not in pkt:
+        times.append(fr.time)
+        if fr.eth_type:
+            ethertypes[fr.eth_type] += 1
+        if fr.eth_src:
+            src_macs[fr.eth_src] += 1
+        if not fr.ip_src:
             continue
-        ip = pkt[IP]
-        ip_protos[ip.proto] += 1
-        ttls[ip.ttl] += 1
-        for addr in (ip.src, ip.dst):
-            try:
-                parsed = ipaddress.ip_address(addr)
-            except ValueError:
-                continue
-            if any(parsed in net for net in DOCUMENTATION_NETS):
+        ip_protos[fr.ip_proto] += 1
+        ttls[fr.ip_ttl] += 1
+        for addr in (fr.ip_src, fr.ip_dst):
+            if addr.startswith(doc_nets):
                 doc_ips[addr] += 1
-        if checksum_sampled < 2000:
+        if checksum_sampled < 2000 and fr.ip_header:
             checksum_sampled += 1
-            if ip.chksum == 0:
+            if fr.ip_chksum == 0:
                 zero_checksums += 1
-            else:
-                try:
-                    probe = ip.copy()
-                    original = probe.chksum
-                    del probe.chksum
-                    if IP(bytes(probe)).chksum != original:
-                        bad_ip_checksums += 1
-                except Exception:
-                    pass
-        if TCP in pkt:
-            tcp = pkt[TCP]
-            windows[tcp.window] += 1
-            if tcp.flags & 0x02 and not tcp.flags & 0x10:
-                syn_isns[tcp.seq] += 1
-            if Raw in pkt:
+            elif not _ip_checksum_ok(fr.ip_header):
+                bad_ip_checksums += 1
+        if fr.tcp_sport >= 0:
+            windows[fr.tcp_window] += 1
+            if fr.tcp_flags & 0x02 and not fr.tcp_flags & 0x10:
+                syn_isns[fr.tcp_seq] += 1
+            if fr.payload_len:
                 payload_packets += 1
-                key = (ip.src, ip.dst, tcp.sport, tcp.dport, tcp.seq,
-                       len(bytes(pkt[Raw].load)))
+                key = (fr.ip_src, fr.ip_dst, fr.tcp_sport, fr.tcp_dport,
+                       fr.tcp_seq, fr.payload_len)
                 if key in payload_keys:
                     retransmissions += 1
                 payload_keys.add(key)
-        if UDP in pkt and DNS in pkt and pkt[DNS].qd is not None:
-            try:
-                qname = pkt[DNS].qd.qname.decode("utf-8", errors="replace").rstrip(".").lower()
-            except Exception:
-                qname = ""
-            if qname:
-                dns_names += 1
-                if qname.endswith(LAB_TLDS):
-                    lab_names[qname] += 1
-                elif qname.endswith((".lan", ".local", ".internal", ".home")):
-                    local_names += 1
+        if fr.udp_sport >= 0 and fr.dns_qname:
+            qname = fr.dns_qname.lower()
+            dns_names += 1
+            if qname.endswith(LAB_TLDS):
+                lab_names[qname] += 1
+            elif qname.endswith((".lan", ".local", ".internal", ".home")):
+                local_names += 1
 
     signals = []
 
@@ -266,11 +260,9 @@ def decision(assessment):
 
 
 def assess_capture(pcap_path):
-    """Stream a capture file and assess it without loading it all."""
-    from scapy.all import PcapReader
-
-    with PcapReader(str(pcap_path)) as reader:
-        return assess_packets(reader)
+    """Assess a capture file with the shared fast reader."""
+    from modules.capture import read_once
+    return assess_packets(read_once(pcap_path).packets)
 
 
 def format_notice(assessment):

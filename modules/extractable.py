@@ -49,14 +49,14 @@ def _entry(name, data, source):
 
 
 def _streams(packets):
-    from scapy.all import Ether, IP, TCP, Raw
+    from modules.frames import iter_frames
     streams = defaultdict(list)
-    for pkt in packets:
-        if IP in pkt and TCP in pkt and Raw in pkt:
-            tcp = pkt[TCP]
-            key = tuple(sorted([(pkt[IP].src, tcp.sport), (pkt[IP].dst, tcp.dport)]))
-            streams[key].append((float(pkt.time), pkt[IP].src, tcp.sport,
-                                 pkt[IP].dst, tcp.dport, bytes(pkt[Raw].load)))
+    for fr in iter_frames(packets):
+        if fr.ip_src and fr.tcp_sport >= 0 and fr.payload:
+            key = tuple(sorted([(fr.ip_src, fr.tcp_sport),
+                                (fr.ip_dst, fr.tcp_dport)]))
+            streams[key].append((fr.time, fr.ip_src, fr.tcp_sport,
+                                 fr.ip_dst, fr.tcp_dport, fr.payload))
     return streams
 
 
@@ -142,13 +142,39 @@ def collect(packets):
     return unique
 
 
-def collect_tshark(pcap_path):
-    """Files tshark can export (HTTP/SMB/TFTP/IMF), read into memory."""
+_TSHARK_CACHE = {}
+
+
+def collect_tshark(pcap_path, buckets=None):
+    """Files tshark can export (HTTP/SMB/TFTP/IMF), read into memory.
+
+    Each export is a full tshark pass over the capture, so protocols whose
+    ports never appear are skipped instead of rescanning for nothing.
+    """
     import subprocess
     import tempfile
+    protos = ["http", "smb", "tftp", "imf"]
+    if buckets:
+        tcp_ports = set(buckets.get("tcp_port", {}))
+        udp_ports = set(buckets.get("udp_port", {}))
+        if not tcp_ports & {80, 8080, 8000, 8888}:
+            protos.remove("http")
+        if not tcp_ports & {445, 139}:
+            protos.remove("smb")
+        if 69 not in udp_ports:
+            protos.remove("tftp")
+        if not tcp_ports & {25, 110, 143, 587, 993, 995}:
+            protos.remove("imf")
+    try:
+        stat = os.stat(pcap_path)
+        cache_key = (os.path.abspath(str(pcap_path)), stat.st_mtime, stat.st_size)
+    except OSError:
+        cache_key = None
+    if cache_key and cache_key in _TSHARK_CACHE:
+        return list(_TSHARK_CACHE[cache_key])
     found = []
     with tempfile.TemporaryDirectory() as tmp:
-        for proto in ("http", "smb", "tftp", "imf"):
+        for proto in protos:
             out = os.path.join(tmp, proto)
             os.makedirs(out, exist_ok=True)
             try:
@@ -162,6 +188,8 @@ def collect_tshark(pcap_path):
                 if os.path.isfile(path) and os.path.getsize(path) > 0:
                     with open(path, "rb") as fh:
                         found.append(_entry(name, fh.read(), proto.upper()))
+    if cache_key:
+        _TSHARK_CACHE[cache_key] = list(found)
     return found
 
 

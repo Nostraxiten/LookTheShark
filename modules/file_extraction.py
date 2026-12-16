@@ -112,59 +112,41 @@ def hash_file(filepath: str) -> dict:
     }
 
 
-def extract_objects(pcap_path: str, output_dir: str) -> list:
+def extract_objects(pcap_path: str, output_dir: str, buckets=None) -> list:
+    """Transferred files via tshark --export-objects (HTTP, SMB, TFTP, IMF).
+
+    Shares one cached export with the extractable-files listing instead
+    of paying four extra full tshark passes, and skips protocols whose
+    ports never appear in the capture.
     """
-    Uses tshark --export-objects to extract transferred files.
-    Supports HTTP, SMB, TFTP, IMF.
-    """
+    from modules import extractable
     extracted = []
-    protocols = ["http", "smb", "tftp", "imf"]
-
-    for proto in protocols:
-        proto_dir = os.path.join(output_dir, proto)
+    for item in extractable.collect_tshark(pcap_path, buckets):
+        proto_dir = os.path.join(output_dir, item["source"].lower())
         os.makedirs(proto_dir, exist_ok=True)
-
-        try:
-            subprocess.run(
-                [
-                    "tshark", "-r", pcap_path,
-                    "--export-objects", f"{proto},{proto_dir}",
-                    "-Q",
-                ],
-                capture_output=True, timeout=120,
-                check=False,
-            )
-        except FileNotFoundError:
-            continue
-        except subprocess.TimeoutExpired:
-            continue
-
-        if os.path.isdir(proto_dir):
-            for fname in os.listdir(proto_dir):
-                fpath = os.path.join(proto_dir, fname)
-                if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
-                    ext = os.path.splitext(fname)[1].lower()
-                    mtime = os.path.getmtime(fpath)
-                    t_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
-                    entropy_score = compute_entropy(fpath)
-                    if entropy_score > 7.0:
-                        entropy_label = f"{entropy_score:.2f} (High)"
-                    elif entropy_score >= 5.0:
-                        entropy_label = f"{entropy_score:.2f} (Medium)"
-                    else:
-                        entropy_label = f"{entropy_score:.2f} (Low)"
-
-                    extracted.append({
-                        "protocol": proto.upper(),
-                        "filename": fname,
-                        "filepath": fpath,
-                        "size": os.path.getsize(fpath),
-                        "extension": ext,
-                        "timestamp": t_str,
-                        "entropy_score": entropy_score,
-                        "entropy_label": entropy_label,
-                    })
-
+        fpath = os.path.join(proto_dir, extractable.safe_name(item["name"]))
+        if not os.path.exists(fpath):
+            with open(fpath, "wb") as fh:
+                fh.write(item["data"])
+            os.chmod(fpath, 0o600)
+        entropy_score = compute_entropy(fpath)
+        if entropy_score > 7.0:
+            entropy_label = f"{entropy_score:.2f} (High)"
+        elif entropy_score >= 5.0:
+            entropy_label = f"{entropy_score:.2f} (Medium)"
+        else:
+            entropy_label = f"{entropy_score:.2f} (Low)"
+        extracted.append({
+            "protocol": item["source"],
+            "filename": item["name"],
+            "filepath": fpath,
+            "size": item["size"],
+            "extension": os.path.splitext(item["name"])[1].lower(),
+            "timestamp": datetime.fromtimestamp(
+                os.path.getmtime(fpath)).strftime("%Y-%m-%d %H:%M:%S"),
+            "entropy_score": entropy_score,
+            "entropy_label": entropy_label,
+        })
     return extracted
 
 
@@ -275,7 +257,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
     os.makedirs(output_dir, exist_ok=True)
 
     console.print(f"  [dim]Extracting objects with tshark...[/]")
-    extracted = extract_objects(pcap_path, output_dir)
+    extracted = extract_objects(pcap_path, output_dir, config.get("buckets"))
 
     if not extracted:
         console.print("  [dim]No transferred files extracted.[/]")
