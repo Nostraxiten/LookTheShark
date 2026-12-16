@@ -54,13 +54,21 @@ def _printable_ratio(data):
 
 def _proto_key(fr):
     if fr.tcp_sport >= 0:
-        low = min(fr.tcp_sport, fr.tcp_dport)
+        ports = (fr.tcp_sport, fr.tcp_dport)
+        low = min(ports)
+        known = [p for p in ports if p in _KNOWN_SERVICE_PORTS]
+        if known:
+            return f"TCP/{known[0]}"
         return f"TCP/{low}" if low <= 1024 else \
-            f"TCP/{min(fr.tcp_sport, fr.tcp_dport)}-{max(fr.tcp_sport, fr.tcp_dport)}"
+            f"TCP/{min(ports)}-{max(ports)}"
     if fr.udp_sport >= 0:
-        low = min(fr.udp_sport, fr.udp_dport)
+        ports = (fr.udp_sport, fr.udp_dport)
+        low = min(ports)
+        known = [p for p in ports if p in _KNOWN_SERVICE_PORTS]
+        if known:
+            return f"UDP/{known[0]}"
         return f"UDP/{low}" if low <= 1024 else \
-            f"UDP/{min(fr.udp_sport, fr.udp_dport)}-{max(fr.udp_sport, fr.udp_dport)}"
+            f"UDP/{min(ports)}-{max(ports)}"
     if fr.ip6_src:
         return f"IPv6 next-header {fr.ip6_next}"
     if fr.ip_src:
@@ -99,7 +107,24 @@ def _readable_text(data):
     if not data or len(data) < 8:
         return ""
     if _plaintext_score(data) >= 1.0 and _printable_ratio(data) >= 0.85:
-        return data.decode("utf-8", "replace").strip()
+        text = data.decode("utf-8", "replace").strip()
+        # Real-stack gibberish (TTL bytes spelling k/l/m/n...) is
+        # printable without being text: no spaces, almost no vowels
+        # and a tiny alphabet over a long run is not readable.
+        letters = [c for c in text if c.isalpha()]
+        vowels = sum(1 for c in letters if c.lower() in "aeiou")
+        flag = _FLAG_RE.search(data)
+        plausible = flag and _plausible_flag(
+            flag.group(0).decode("utf-8", "replace"))
+        if not plausible and " " not in text and letters and \
+                vowels / len(letters) < 0.15:
+            return ""
+        if not plausible and len(letters) < 0.5 * len(text):
+            return ""
+        if not plausible and len(text) >= 24 and \
+                len(set(text)) <= 4:
+            return ""
+        return text
     return ""
 
 
@@ -107,6 +132,42 @@ _HEX_TOKEN_RE = re.compile(rb"[0-9a-fA-F]{24,512}")
 _DECOY_WORDS = ("nope", "fake", "decoy", "not_the", "not-the", "try_again",
                 "good_try", "go0dtry", "nice_try", "placeholder",
                 "example", "sample", "dummy", "wrong")
+
+
+def _plausible_flag(text):
+    """Complete flag with a plausible body, or False.
+
+    XOR with a wrong key produces flag-shaped gibberish by chance
+    (wz{wpr}, c6{PT2}, Utcp_tsaMgweIc{iEomAkCQ} in a real capture),
+    so a decrypted candidate must look like a flag a human planted:
+    a sane prefix (not mixed-case noise) and a body that is long
+    hex, word-like with separators, or otherwise structured.
+    """
+    m = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]{1,30})\{([A-Za-z0-9_.\-!]{3,120})\}",
+                     text.strip())
+    if not m:
+        return False
+    prefix, body = m.group(1), m.group(2)
+    # Random mixed case (upper after lower) is gibberish, not a name.
+    if re.search(r"[a-z][A-Z]", prefix):
+        return False
+    if len(body) < 8:
+        return False
+    if re.fullmatch(r"[0-9a-fA-F]{16,}", body):
+        return True
+    if "_" in body or "-" in body:
+        return True
+    # Structured token: digits plus letters, not pure random case.
+    if any(c.isdigit() for c in body) and \
+            not re.search(r"[a-z][A-Z]|[A-Z][a-z][A-Z]", body):
+        return True
+    return False
+
+
+# Known discovery/service ports above 1024: their constant tokens
+# (mDNS, SSDP, Spotify Connect...) are protocol, not covert keys.
+_KNOWN_SERVICE_PORTS = {1900, 3702, 5353, 5355, 57621, 1194, 4500,
+                        51820, 3389, 3306, 5432, 6379, 27017, 11211}
 
 
 def _flag_assessment(text):
@@ -664,11 +725,19 @@ def _hex_and_fragment_channels(frames, findings, extra_ciphertexts):
                 extra_ciphertexts.append((proto, bytes(buf), fr))
 
 
-def hunt(frames, max_groups=400, sample_per_group=200):
+def hunt(frames, max_groups=400, sample_per_group=200,
+         synthetic_suspect=False):
     """Return list of covert findings (dicts), evidence first.
 
     Each: kind, title, detail, evidence, confidence, proto, src, dst,
     when, decrypted (optional verbatim plaintext).
+
+    synthetic_suspect: the capture already looks synthetic, so a
+    planted flag is plausible. In a capture that does not look
+    synthetic, XOR only affirms a flag with strong key evidence
+    (labelled key, rare-option content, constant ICMP identifier);
+    a constant token in ordinary traffic is not enough, because
+    XORing real traffic with it invents flags by chance.
     """
     frames = list(frames)
     findings = []
@@ -798,7 +867,13 @@ def hunt(frames, max_groups=400, sample_per_group=200):
                        "TCP/5060", "UDP/5060", "UDP/161", "UDP/162",
                        "TCP/88", "UDP/88", "TCP/179", "TCP/502",
                        "TCP/2049", "TCP/27017", "TCP/4840", "TCP/5672",
-                       "TCP/20000"}
+                       "TCP/20000",
+                       # Discovery protocols: constant tokens there
+                       # are the protocol talking, not a covert key.
+                       "UDP/5353", "UDP/57621", "UDP/1900", "UDP/3702",
+                       "UDP/5355", "UDP/137", "UDP/138", "UDP/123",
+                       "UDP/67", "UDP/68", "UDP/69", "UDP/514",
+                       "UDP/520", "TCP/5353", "TCP/1900"}
     encrypted_groups = []
     for proto, group in list(groups.items())[:max_groups]:
         payloads = [fr.payload for fr in group if fr.payload]
@@ -996,10 +1071,27 @@ def hunt(frames, max_groups=400, sample_per_group=200):
                 if score >= 1.4:
                     break
         # Short printable gibberish is what XOR with a wrong key
-        # produces by chance; a real decrypt is flag-shaped or long
-        # enough to be word-like, not eight lucky characters.
-        if best and best[0] >= 1.0 and _printable_ratio(best[2]) >= 0.85 \
-                and (_FLAG_RE.search(best[2]) or len(best[2].strip()) >= 16):
+        # produces by chance; a real decrypt is a plausible complete
+        # flag or long word-like text, not eight lucky characters.
+        # In a capture that does not look synthetic, a flag claim
+        # also needs strong key evidence: a constant token in
+        # ordinary traffic (mDNS, Spotify Connect...) XORed against
+        # real payloads invents flags, as seen in a real spoof
+        # capture. Weak keys may still decrypt long readable text.
+        strong_key = not key_evidence.startswith("constant identifier")
+        flag_match = _FLAG_RE.search(best[2]) if best else None
+        plausible = bool(flag_match) and _plausible_flag(
+            flag_match.group(0).decode("utf-8", "replace"))
+        words = len(re.findall(rb"[A-Za-z]{3,}", best[2])) if best else 0
+        claim = False
+        if best and best[0] >= 1.0 and _printable_ratio(best[2]) >= 0.85:
+            if plausible and (strong_key or synthetic_suspect):
+                claim = True
+            elif not flag_match and len(best[2].strip()) >= 24 \
+                    and words >= 4 and best[2].count(b" ") >= 3 \
+                    and (strong_key or synthetic_suspect):
+                claim = True
+        if claim:
             score, proto, plain, fr = best
             text = plain.decode("utf-8", "replace").strip()
             # Drop non-printable tail bytes (padding after the text).
@@ -1069,6 +1161,10 @@ def hunt(frames, max_groups=400, sample_per_group=200):
         if m:
             flag_text = m.group(0).decode("utf-8", "replace")
             is_decoy, reasons = _flag_assessment(flag_text)
+            # Implausible flag-shaped gibberish is not a candidate;
+            # decoys/incomplete planted flags still are.
+            if not (_plausible_flag(flag_text) or is_decoy):
+                continue
             f["flag_text"] = flag_text
             f["flag_assessment"] = "decoy" if is_decoy else "real"
             f["flag_reasons"] = reasons

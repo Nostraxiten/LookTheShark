@@ -1,0 +1,121 @@
+"""Presentation modes: legacy separated sections vs new flowing
+story, same data either way; short lines on narrow screens."""
+import os
+
+import pytest
+
+from modules import Finding, Confidence
+from modules.story import analyze
+from ui.presentation import (normalize_presentation, render_story,
+                             render_findings, render_files, wrap_lines,
+                             split_story_sections)
+
+WALLY = os.environ.get(
+    "WALLY_PCAP",
+    os.path.expanduser("~/workspace/user/files/donde_esta_wally.pcap"))
+
+STORY = """SUMMARY - DEVICES TO WATCH
+One line per device.
+[DANGEROUS] supposed IMPRESORA-02 (192.168.40.107): contradiction
+
+CAPTURE STORY
+What the capture shows.
+This device, supposed IMPRESORA-02:
+  [08:38:00 UTC] did: cleartext Telnet (confidence high)
+
+FLAG CANDIDATES
+  possible lab flags: 1
+  real flag: FLAG{example_flag_here}
+
+PROTOCOL COVERAGE
+  DNS: 10 packets, 2 device(s), readable
+"""
+
+
+def test_normalize_presentation():
+    assert normalize_presentation("legacy") == "legacy"
+    assert normalize_presentation("LEGACY") == "legacy"
+    assert normalize_presentation("new") == "new"
+    assert normalize_presentation(None) == "new"
+    assert normalize_presentation("whatever") == "new"
+
+
+def test_legacy_separates_sections_without_losing_data():
+    lines = render_story(STORY, "legacy")
+    text = "\n".join(lines)
+    for heading in ("SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
+                    "FLAG CANDIDATES", "PROTOCOL COVERAGE"):
+        assert heading in text
+        # Each heading sits in its own ==== block.
+        idx = lines.index(f"  {heading}")
+        assert lines[idx - 1] == "=" * 64
+        assert lines[idx + 1] == "=" * 64
+    assert "IMPRESORA-02" in text
+    assert "FLAG{example_flag_here}" in text
+    assert "DNS: 10 packets" in text
+    # Every original line survives.
+    for line in STORY.splitlines():
+        if line.strip() and line.strip() not in (
+                "SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
+                "FLAG CANDIDATES", "PROTOCOL COVERAGE"):
+            assert line in text
+
+
+def test_new_presentation_is_the_flowing_story():
+    lines = render_story(STORY, "new")
+    assert "\n".join(lines).strip() == STORY.strip()
+    assert "=" * 64 not in lines
+
+
+def test_split_story_sections_keeps_everything():
+    sections = split_story_sections(STORY)
+    assert [h for h, _b in sections] == [
+        "SUMMARY - DEVICES TO WATCH", "CAPTURE STORY",
+        "FLAG CANDIDATES", "PROTOCOL COVERAGE"]
+
+
+def test_narrow_screen_short_lines_flag_not_broken():
+    long_line = ("  [DANGEROUS] supposed IMPRESORA-02 "
+                 "(192.168.40.107, MAC b8:27:eb:f9:2f:04): it announces "
+                 "itself as a printer but the MAC belongs to Raspberry Pi")
+    lines = wrap_lines(long_line + "\n  real flag: "
+                       "FLAG{0123456789abcdef0123456789abcdef}", 48)
+    assert all(len(line) <= 48 for line in lines)
+    assert any("FLAG{0123456789abcdef0123456789abcdef}" in line
+               for line in lines)
+    # Wide / piped output is untouched.
+    assert wrap_lines(long_line, None) == [long_line]
+    assert wrap_lines(long_line, 200) == [long_line]
+
+
+def test_legacy_findings_and_files_sections():
+    finding = Finding(
+        title="ARP spoofing", description="Gateway claimed by 2 MACs",
+        severity="high", confidence=Confidence.HIGH, module="story",
+        evidence="172.18.0.1 x2164", pattern="arp_spoofing")
+    legacy = "\n".join(render_findings([finding], "legacy"))
+    assert "  FINDINGS" in legacy
+    assert "[HIGH] ARP spoofing" in legacy
+    assert "Evidence: 172.18.0.1 x2164" in legacy
+    new = "\n".join(render_findings([finding], "new"))
+    assert "[HIGH] ARP spoofing" in new
+    files = "\n".join(render_files("1. plan.txt (10 bytes)", "legacy"))
+    assert "  EXTRACTABLE FILES" in files
+    assert "1. plan.txt" in files
+
+
+@pytest.mark.skipif(not os.path.isfile(WALLY), reason="Wally pcap not present")
+def test_wally_both_presentations_same_truth():
+    text, _findings, _devices, _mails = analyze(
+        WALLY, synthetic_suspect=True)
+    for mode in ("new", "legacy"):
+        shown = "\n".join(render_story(text, mode))
+        assert "IMPRESORA-02" in shown
+        assert "WALLY{r4y4s_r0j4s_y_bl4nc4s}" in shown
+        assert "SUMMARY - DEVICES TO WATCH" in shown
+        assert "CAPTURE STORY" in shown
+        assert "PROTOCOL COVERAGE" in shown
+    legacy = render_story(text, "legacy", width=60)
+    # Short lines, except single unbreakable tokens (flags, URLs).
+    assert all(len(line) <= 62 or len(line.split()) <= 2
+               for line in legacy)

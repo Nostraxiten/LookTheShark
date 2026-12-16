@@ -155,20 +155,22 @@ def _decode_dns_payload(labels):
     return "", ""
 
 
-def analyze(pcap_path):
+def analyze(pcap_path, synthetic_suspect=False):
     """Returns (story_text, findings, devices, mails). Raises on unreadable capture."""
     from modules.capture import read_once
-    return analyze_packets(read_once(pcap_path).packets)
+    return analyze_packets(read_once(pcap_path).packets,
+                           synthetic_suspect=synthetic_suspect)
 
 
-def analyze_packets(packets):
+def analyze_packets(packets, synthetic_suspect=False):
     """Story over an already-read packet list (shared single read)."""
-    result = analyze_packets_detailed(packets)
+    result = analyze_packets_detailed(packets,
+                                      synthetic_suspect=synthetic_suspect)
     return (result["story_text"], result["findings"],
             result["devices"], result["mails"])
 
 
-def analyze_packets_detailed(packets):
+def analyze_packets_detailed(packets, synthetic_suspect=False):
     """Story plus the untrimmed full text for the giant Markdown.
 
     The normal story aggregates above the threshold of 10 and says
@@ -920,7 +922,8 @@ def analyze_packets_detailed(packets):
     # that appears in the capture itself ──
     try:
         from modules.covert import hunt as _covert_hunt
-        covert = _covert_hunt(all_frames)
+        covert = _covert_hunt(all_frames,
+                              synthetic_suspect=synthetic_suspect)
     except Exception:
         covert = []
     for item in covert:
@@ -1096,15 +1099,19 @@ def analyze_packets_detailed(packets):
             flag_candidates.append(item)
     # Flags the anomalous-text hunt read verbatim count too.
     try:
-        from modules.covert import _flag_assessment as _assess_flag
+        from modules.covert import (_flag_assessment as _assess_flag,
+                                    _plausible_flag as _plausible)
     except Exception:
         _assess_flag = lambda _t: (False, [])
+        _plausible = lambda _t: True
     for when, proto_key, _mac, src, dst, snippet, why, _rare in anomalies:
         m = re.search(r"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]{3,120}\}",
                       snippet)
         if m and m.group(0) not in _seen_flags:
             _seen_flags.add(m.group(0))
             is_decoy, reasons = _assess_flag(m.group(0))
+            if not (_plausible(m.group(0)) or is_decoy):
+                continue
             flag_candidates.append({
                 "flag_text": m.group(0),
                 "flag_assessment": "decoy" if is_decoy else "real",
@@ -1279,7 +1286,10 @@ def run(pcap_path, config, console):
     """Run the story engine, print it, stash text in config, return findings."""
     try:
         from modules.capture import read_once
-        result = analyze_packets_detailed(read_once(pcap_path).packets)
+        result = analyze_packets_detailed(
+            read_once(pcap_path).packets,
+            synthetic_suspect=bool(
+                (config.get("synthetic_assessment") or {}).get("suspect")))
         story_text, findings = result["story_text"], result["findings"]
     except Exception as e:
         console.print(f"  [bold red][FAIL] Story engine could not read the capture: {e}[/]")
@@ -1287,6 +1297,9 @@ def run(pcap_path, config, console):
         return []
     config["story_text"] = story_text
     config["story_full_text"] = result["full_text"]
-    for line in story_text.splitlines():
+    from ui.presentation import render_story, display_width
+    for line in render_story(story_text,
+                             config.get("presentation", "new"),
+                             display_width(console)):
         console.print("  " + line.replace("[", "(").replace("]", ")") if line else "")
     return findings
