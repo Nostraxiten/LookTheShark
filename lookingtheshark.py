@@ -41,6 +41,7 @@ except ImportError:
 try:
     from rich.console import Console
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
+    from rich.prompt import Confirm
 except ImportError:
     print("[ERROR] rich not installed. Run: pip install -r requirements.txt")
     sys.exit(1)
@@ -50,7 +51,7 @@ from ui.banner import show_banner
 from ui.menu import prompt_file, select_modules, prompt_export_format, MENU_ITEMS
 
 # ── Import modules ────────────────────────────────────
-from modules import Finding
+from modules import Finding, aggregate_findings
 import modules.ip_hosts
 import modules.protocols
 import modules.file_extraction
@@ -64,6 +65,10 @@ import modules.reputation_offline
 import modules.mitre_mapping
 import modules.diff_engine
 import modules.report_builder
+import modules.story
+import modules.synthetic
+import modules.capture
+import modules.extractable
 
 # ──────────────────────────────────────────────────────
 # Tool registry
@@ -84,28 +89,24 @@ TOOLS = {
 }
 
 def load_capture(filepath: str, console: Console, progress=None, task_id=None) -> list:
-    """Loads and parses the pcap using pyshark."""
+    """Module evidence via one tshark fields pass (fast, C-side dissection
+    of only the fields modules read). Returns a real list: the previous
+    pyshark FileCapture reported len 0 after iteration, so modules were
+    silently skipped."""
     if progress is None:
         console.print(f"  [dim]Parsing capture {filepath}... (this may take a while)[/]")
+    started = time.perf_counter()
     try:
-        try:
-            loop = asyncio.get_event_loop_policy().get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-        if loop.is_closed():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-
-        # keep_packets=True to iterate multiple times
-        cap = pyshark.FileCapture(filepath, keep_packets=True)
-        cap.load_packets()
-        if progress is not None and task_id is not None:
-            progress.update(task_id, completed=1, description="[green]Capture parsed[/]")
-        return cap
+        packets = modules.capture.tshark_packets(filepath)
     except Exception as e:
         console.print(f"  [bold red][FAIL] Error reading capture:[/] {e}")
         return []
+    if progress is not None and task_id is not None:
+        elapsed = max(time.perf_counter() - started, 0.001)
+        progress.update(task_id, total=len(packets), completed=len(packets),
+                        description="[green]Capture read (tshark evidence)[/]",
+                        status=f"{len(packets)} packets - {len(packets)/elapsed:.0f}/s")
+    return packets
 
 def load_json(filepath: str, console: Console) -> dict:
     if not filepath: return {}
@@ -131,16 +132,47 @@ def run_analysis(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         BarColumn(),
-        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        TextColumn("{task.fields[status]}"),
         TimeElapsedColumn(),
         console=console,
+        disable=not console.is_terminal,
     ) as progress:
 
-        parse_task = progress.add_task(f"[cyan]Parsing capture {os.path.basename(pcap_path)}...", total=1)
+        story_task = progress.add_task("[cyan]Reading the story (built-in engine)...",
+                                       total=None, status="")
+        parse_task = progress.add_task(f"[cyan]Reading capture {os.path.basename(pcap_path)}",
+                                       total=None, status="waiting")
+
+        # Story engine first: works without tshark (Scapy) and never
+        # pretends an empty report is an analysis.
+        shared = config.get("shared_capture")
+        if shared is not None:
+            try:
+                story_text, story_findings, _dev, _mails = modules.story.analyze_packets(shared.packets)
+                config["story_text"] = story_text
+                for line in story_text.splitlines():
+                    progress.print("  " + line.replace("[", "(").replace("]", ")") if line else "")
+            except Exception as e:
+                config["story_error"] = str(e); story_findings = []
+        else:
+            story_findings = modules.story.run(pcap_path, config, console)
+        progress.update(story_task, total=1, completed=1,
+                        description="[green]Story read[/]", status="")
+        all_findings.extend(story_findings)
+        if config.get("story_error") and not story_findings:
+            progress.print("  [bold red][FAIL] The capture could not be analysed. No empty report will be generated.[/]")
+            return [], {}
 
         packets = load_capture(pcap_path, console, progress, parse_task)
         if not packets:
-            return [], {}
+            progress.print("  [bold yellow][!] tshark unavailable or capture unreadable by pyshark: "
+                           "continuing with the story engine only (Scapy). "
+                           "The remaining modules will not run.[/]")
+            capture_info = {"name": os.path.basename(pcap_path), "packets": "no tshark",
+                            "duration": "Unknown", "path": pcap_path,
+                            "synthetic_assessment": config.get("synthetic_assessment")}
+            config["capture_info"] = capture_info
+            return all_findings, capture_info
 
         duration = "Unknown"
         try:
@@ -156,7 +188,8 @@ def run_analysis(
             "name":     os.path.basename(pcap_path),
             "packets":  len(packets),
             "duration": duration,
-            "path":     pcap_path
+            "path":     pcap_path,
+            "synthetic_assessment": config.get("synthetic_assessment")
         }
 
         config["pcap_path"] = pcap_path  # For extraction
@@ -168,12 +201,12 @@ def run_analysis(
         modules_to_run = [m for m in selected_modules if m not in ("mitre", "diff")]
 
         if modules_to_run:
-            mod_task = progress.add_task("[cyan]Analyzing modules...", total=len(modules_to_run))
+            mod_task = progress.add_task("[cyan]Analysing modules...", total=len(modules_to_run), status=f"0/{len(modules_to_run)}")
 
             for mod_id in modules_to_run:
                 tool = TOOLS.get(mod_id)
                 if tool and tool["fn"]:
-                    progress.update(mod_task, description=f"[cyan]Running {tool['name']}...")
+                    progress.update(mod_task, description=f"[cyan]Module: {tool['name']}", status=f"{modules_to_run.index(mod_id)}/{len(modules_to_run)}")
                     try:
                         findings = tool["fn"](packets, config, console)
                         if findings:
@@ -182,16 +215,67 @@ def run_analysis(
                         progress.print(f"  [bold red][FAIL] Error in {tool['name']}:[/] {e}")
                 progress.advance(mod_task)
 
-            progress.update(mod_task, description="[green]Module analysis completed[/]")
+            progress.update(mod_task, description="[green]Modules analysed[/]", status=f"{len(modules_to_run)}/{len(modules_to_run)}")
 
+        all_findings = aggregate_findings(all_findings)
         # MITRE Mapping at the end
         if "mitre" in selected_modules or config.get("mitre_mode"):
-            mitre_task = progress.add_task("[cyan]Mapping to MITRE ATT&CK...", total=1)
+            mitre_task = progress.add_task("[cyan]Mapping MITRE ATT&CK...", total=None, status="")
             config["mitre_mode"] = True
             modules.mitre_mapping.run(all_findings, config, console)
-            progress.update(mitre_task, completed=1, description="[green]MITRE mapping completed[/]")
+            progress.update(mitre_task, total=1, completed=1, description="[green]MITRE mapped[/]", status="")
 
     return all_findings, capture_info
+
+
+def check_synthetic(pcap_path, config, console, treat_as_real=False):
+    """Warn if the capture looks synthetic; ask before full analysis.
+
+    Returns True to run the full analysis. Near-total suspicion (99-100)
+    backed by many independent signals audits automatically without
+    asking; the report stays marked. Otherwise, in interactive mode a
+    "no" stops after this summary: no modules, no report. Non-interactive
+    runs never block; they warn, mark the report and continue.
+    """
+    try:
+        shared = config.get("shared_capture")
+        assessment = (modules.synthetic.assess_packets(shared.packets)
+                      if shared is not None else
+                      modules.synthetic.assess_capture(pcap_path))
+    except Exception as e:
+        console.print(f"  [dim]Could not check whether the capture is synthetic: {e}[/]")
+        return True
+    config["synthetic_assessment"] = assessment
+    if not assessment["suspect"]:
+        return True
+    config["synthetic_notice"] = modules.synthetic.format_notice(assessment)
+    console.print()
+    for line in config["synthetic_notice"].splitlines():
+        console.print("  [bold yellow]" + line.replace("[", "(").replace("]", ")") + "[/]")
+    console.print()
+    if modules.synthetic.decision(assessment) == "auto":
+        console.print("  [dim]Near-total suspicion with many independent signals: "
+                      "auditing automatically as if it were real, without asking, "
+                      "with this warning in the report.[/]")
+        return True
+    if treat_as_real:
+        console.print("  [dim]--treat-as-real: running the tests as if it were a real pcap, "
+                      "with this warning in the report.[/]")
+        return True
+    if console.is_terminal and sys.stdin.isatty():
+        proceed = Confirm.ask(
+            "  The pcap might be synthetic. "
+            "Run the tests as if it were a real pcap?",
+            console=console, default=True)
+        if not proceed:
+            console.print("  [dim]Understood: this summary only, no full analysis or report.[/]")
+            return False
+        console.print("  [dim]Analysing as real, marking the report as a possibly "
+                      "synthetic capture.[/]")
+    else:
+        console.print("  [dim]Non-interactive mode: continuing without blocking, "
+                      "with this warning in the output and report.[/]")
+    return True
 
 
 def main():
@@ -210,6 +294,16 @@ def main():
     parser.add_argument("--output", help="Base path for generated report (without extension)")
     parser.add_argument("--color", action="store_true", help="Force ANSI colors")
     parser.add_argument("--menu", action="store_true", help="Interactive menu mode")
+    parser.add_argument("--treat-as-real", action="store_true",
+                        help="If the capture looks synthetic, run the full analysis anyway "
+                             "without asking (the report stays marked)")
+    parser.add_argument("--list-files", action="store_true",
+                        help="List extractable files in the capture (numbered, with hash)")
+    parser.add_argument("--extract-files", nargs="?", const="all", default=None,
+                        metavar="SELECTION",
+                        help="Extract files by number (e.g. 1,3 or 2-4) or all")
+    parser.add_argument("--extract-dir", default="looktheshark_extracted",
+                        help="Folder for extracted files (nothing is executed)")
 
     args = parser.parse_args()
 
@@ -279,6 +373,34 @@ def main():
             if args.deep: mods.append("heuristics")
             if args.mitre: mods.append("mitre")
 
+    try:
+        total_bytes = os.path.getsize(pcap_path)
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                      BarColumn(), TextColumn("{task.fields[status]}"),
+                      TimeElapsedColumn(), console=console,
+                      disable=not console.is_terminal) as progress:
+            read_task = progress.add_task(
+                f"[cyan]Reading capture {os.path.basename(pcap_path)}",
+                total=total_bytes or None, status="")
+
+            def _cb(packets, done, total, elapsed):
+                progress.update(
+                    read_task, completed=min(done, total) if total else done,
+                    status=modules.capture.format_eta(done, total, elapsed, packets))
+
+            config["shared_capture"] = modules.capture.read_once(pcap_path, progress_cb=_cb)
+            progress.update(read_task, completed=total_bytes,
+                            description="[green]Capture read[/]",
+                            status=f"{len(config['shared_capture'].packets)} packets")
+        check = config["shared_capture"].verify()
+        if not check["ok"]:
+            console.print(f"  [bold yellow][!] Read cross-check: {check['bucketed']}/{check['packets']} packets classified[/]")
+    except Exception as e:
+        console.print(f"  [bold red][FAIL] Could not read the capture: {e}[/]")
+        sys.exit(2)
+    if not check_synthetic(pcap_path, config, console, treat_as_real=args.treat_as_real):
+        sys.exit(0)
+
     console.print()
     console.print(SEPARATOR)
 
@@ -287,11 +409,45 @@ def main():
 
     findings, cap_info = run_analysis(pcap_path, mods, config, console)
 
+    if not cap_info:
+        console.print("  [bold red][FAIL] Analysis not performed: check the error above.[/]")
+        sys.exit(2)
+
+    # ── EXTRACTABLE FILES ──────────────────────────────
+    try:
+        files = modules.extractable.merge(
+            modules.extractable.collect(config["shared_capture"].packets),
+            modules.extractable.collect_tshark(pcap_path))
+    except Exception as e:
+        files = []
+        console.print(f"  [dim]Could not look for extractable files: {e}[/]")
+    if files or args.list_files:
+        console.print(SEPARATOR)
+        for line in modules.extractable.format_list(files).splitlines():
+            console.print("  " + line.replace("[", "(").replace("]", ")"))
+    selection = args.extract_files
+    if files and selection is None and console.is_terminal and sys.stdin.isatty():
+        from rich.prompt import Prompt
+        answer = Prompt.ask("  Numbers to extract (e.g. 1,3 / all / Enter for none)",
+                            console=console, default="")
+        selection = answer.strip() or None
+    if files and selection:
+        try:
+            indexes = modules.extractable.parse_selection(selection, len(files))
+            written = modules.extractable.extract(files, indexes, args.extract_dir)
+            for path in written:
+                console.print(f"  [green]Extracted (not executed):[/] {path}")
+        except ValueError as e:
+            console.print(f"  [bold red][FAIL] {e}[/]")
+
     # ── EXPORT ─────────────────────────────────────────
     if config.get("format"):
         console.print(SEPARATOR)
-        console.print("  [bold white]Generating reports...[/]")
-        modules.report_builder.build_reports(findings, config, cap_info)
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                      TimeElapsedColumn(), console=console,
+                      disable=not console.is_terminal) as progress:
+            progress.add_task("[cyan]Generating report...", total=None)
+            modules.report_builder.build_reports(findings, config, cap_info)
 
     elapsed_time = time.perf_counter() - start_time
     console.print(SEPARATOR)

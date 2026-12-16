@@ -36,9 +36,46 @@ MENU_ITEMS = [
 ]
 
 
+
+CAPTURE_EXTS = (".pcap", ".pcapng", ".cap")
+
+def find_captures(extra_dirs=None):
+    """Captures in cwd, Downloads and Desktop, newest first."""
+    dirs = [os.getcwd()]
+    home = os.path.expanduser("~")
+    for name in ("Downloads", "Descargas", "Desktop", "Escritorio"):
+        dirs.append(os.path.join(home, name))
+    if extra_dirs:
+        dirs.extend(extra_dirs)
+    found = {}
+    for d in dirs:
+        try:
+            for entry in os.scandir(d):
+                if entry.is_file() and entry.name.lower().endswith(CAPTURE_EXTS):
+                    found[os.path.abspath(entry.path)] = entry.stat().st_mtime
+        except OSError:
+            continue
+    return sorted(found, key=lambda p: found[p], reverse=True)
+
+def filter_captures(captures, fragment):
+    fragment = fragment.strip().lower()
+    if not fragment:
+        return captures
+    return [c for c in captures if fragment in os.path.basename(c).lower()]
+
 def prompt_file(console: Console) -> Optional[str]:
     """Requests the pcap file path from the user."""
-    console.print(f"  {ICONS['file']} [bold white]Capture file path (.pcap / .pcapng):[/]")
+    console.print(f"  {ICONS['file']} [bold white]Capture file (.pcap / .pcapng):[/]")
+    console.print("  [dim]Number to pick, a name fragment to search, or drag/paste a path.[/]")
+    console.print()
+
+    captures = find_captures()
+    shown = captures[:10]
+    for i, cap in enumerate(shown, 1):
+        console.print(f"  [bold cyan][{i}][/] {os.path.basename(cap)} "
+                      f"[dim]({os.path.getsize(cap):,} bytes, {os.path.dirname(cap)})[/]")
+    if len(captures) > 10:
+        console.print(f"  [dim]... and {len(captures) - 10} more: type part of the name to filter.[/]")
     console.print()
 
     while True:
@@ -48,6 +85,19 @@ def prompt_file(console: Console) -> Optional[str]:
             return None
 
         path = path.strip().strip('"').strip("'")
+
+        if path.isdigit() and 1 <= int(path) <= len(shown):
+            path = shown[int(path) - 1]
+        elif path and not os.path.isfile(path):
+            matches = filter_captures(captures, path)
+            if len(matches) == 1:
+                path = matches[0]
+            elif len(matches) > 1:
+                shown = matches[:10]
+                for i, cap in enumerate(shown, 1):
+                    console.print(f"  [bold cyan][{i}][/] {os.path.basename(cap)} "
+                                  f"[dim]({os.path.getsize(cap):,} bytes)[/]")
+                continue
 
         if not path:
             console.print(f"  {ICONS['warn']} [bold yellow]Empty path. Please try again.[/]")

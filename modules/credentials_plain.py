@@ -16,7 +16,7 @@ from rich.console import Console
 from rich.table import Table
 from rich import box
 
-from modules import Finding, Confidence, safe_get_attr
+from modules import Finding, aggregate_findings, Confidence, safe_get_attr
 from ui.theme import module_header, module_footer, severity_style
 
 
@@ -235,7 +235,7 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
 
                         findings.append(Finding(
                             title="Cleartext credentials (HTTP Basic Auth)",
-                            description=f"Captured unencrypted HTTP Basic Auth credentials — Usuario: {u} | Contraseña: {p}",
+                            description=f"Captured unencrypted HTTP Basic Auth credentials — User: {u} | Password: {p}",
                             severity="critical",
                             confidence=Confidence.HIGH,
                             module=MODULE_ID,
@@ -276,7 +276,7 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
                         title="Cleartext credentials (HTTP POST)",
                         description=(
                             f"Detected unencrypted HTTP form submission — "
-                            f"Usuario: {u} | Contraseña: {p}"
+                            f"User: {u} | Password: {p}"
                         ),
                         severity="high" if (u != "<not specified>" or p != "<not specified>") else "medium",
                         confidence=Confidence.HIGH if p != "<not specified>" else Confidence.MEDIUM,
@@ -326,7 +326,7 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
                     })
                     findings.append(Finding(
                         title="FTP credential intercepted (USER/PASS)",
-                        description=f"FTP credentials captured in cleartext — Usuario: {u} | Contraseña: {p}",
+                        description=f"FTP credentials captured in cleartext — User: {u} | Password: {p}",
                         severity="critical",
                         confidence=Confidence.HIGH,
                         module=MODULE_ID,
@@ -367,7 +367,7 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
                     })
                     findings.append(Finding(
                         title="POP3 credential intercepted (USER/PASS)",
-                        description=f"POP3 authentication captured in cleartext — Usuario: {u} | Contraseña: {p}",
+                        description=f"POP3 authentication captured in cleartext — User: {u} | Password: {p}",
                         severity="critical",
                         confidence=Confidence.HIGH,
                         module=MODULE_ID,
@@ -443,7 +443,7 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
                     title="Telnet credential intercepted",
                     description=(
                         f"Telnet login sequence captured in cleartext — "
-                        f"Usuario: {u} | Contraseña: {p}"
+                        f"User: {u} | Password: {p}"
                     ),
                     severity="critical",
                     confidence=Confidence.HIGH,
@@ -468,7 +468,7 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
             seen_creds.add(key)
             findings.append(Finding(
                 title=f"Cleartext email address exposed ({proto})",
-                description=f"Observed cleartext email transmission in network traffic — Correo: {em}",
+                description=f"Observed cleartext email transmission in network traffic — Email: {em}",
                 severity="medium",
                 confidence=Confidence.HIGH,
                 module=MODULE_ID,
@@ -499,7 +499,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
 
     # ── 1. Table of Intercepted Credentials ──────────────────
     if cred_records:
-        console.print("  [bold white]Captured Cleartext Credentials / Credenciales Extraídas:[/]")
+        console.print("  [bold white]Captured Cleartext Credentials:[/]")
         console.print()
 
         table_c = Table(
@@ -513,7 +513,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
         table_c.add_column("Source IP", width=16)
         table_c.add_column("Destination IP", width=16)
         table_c.add_column("Usuario", style="bold bright_yellow", width=24)
-        table_c.add_column("Contraseña", style="bold bright_red", width=26)
+        table_c.add_column("Password", style="bold bright_red", width=26)
 
         for rec in cred_records:
             table_c.add_row(
@@ -528,7 +528,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
 
     # ── 2. Table of Exposed Email Addresses ───────────────────
     if email_records:
-        console.print("  [bold white]Exposed Email Addresses / Correos Electrónicos Detectados:[/]")
+        console.print("  [bold white]Exposed Email Addresses:[/]")
         console.print()
 
         table_e = Table(
@@ -538,7 +538,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
             border_style="table_border",
             padding=(0, 1),
         )
-        table_e.add_column("Correo Electrónico / Email", style="bold bright_cyan", width=34)
+        table_e.add_column("Email", style="bold bright_cyan", width=34)
         table_e.add_column("Protocolo / Contexto", style="white", width=20)
         table_e.add_column("Origen (Src)", width=16)
         table_e.add_column("Destino (Dst)", width=16)
@@ -555,7 +555,8 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
 
     # ── 3. Findings Detail ────────────────────────────────────
     if findings:
-        console.print("  [bold white]Findings Detail / Detalle de Hallazgos:[/]")
+        console.print("  [bold white]Findings Detail:[/]")
+        findings = aggregate_findings(findings)
         for f in findings:
             console.print(f"  {severity_style(f.severity)}  {f.title}")
             console.print(f"      [bold white]{f.description}[/]")

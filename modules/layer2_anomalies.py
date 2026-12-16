@@ -9,7 +9,7 @@ from typing import List
 
 from rich.console import Console
 
-from modules import Finding, Confidence, safe_get_attr
+from modules import Finding, aggregate_findings, Confidence, safe_get_attr
 from ui.theme import module_header, module_footer, severity_style
 
 
@@ -124,6 +124,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
     findings.extend(dhcp_rogue)
 
     if findings:
+        findings = aggregate_findings(findings)
         for f in findings:
             console.print(f"  {severity_style(f.severity)}  {f.title}")
             console.print(f"      [dim]{f.description}[/]")

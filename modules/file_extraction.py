@@ -19,7 +19,7 @@ from rich.console import Console
 from rich.table import Table
 from rich import box
 
-from modules import Finding, Confidence, format_bytes
+from modules import Finding, aggregate_findings, Confidence, format_bytes
 from ui.theme import module_header, module_footer, severity_style
 
 
@@ -343,6 +343,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
     findings.extend(entropy_findings)
 
     if findings:
+        findings = aggregate_findings(findings)
         for f in findings:
             console.print(f"  {severity_style(f.severity)}  {f.title}")
             console.print(f"      [dim]{f.description}[/]")

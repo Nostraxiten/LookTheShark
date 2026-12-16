@@ -1,0 +1,186 @@
+# Tareas LookTheShark
+
+Corpus extra: GPT genera 5 pcaps famosos hiperrealistas con Scapy y Nox
+descargó uno real de esos 5. Prueba: si LookTheShark distingue cuál es
+sintético y cuál real, y si entiende la referencia de cada caso.
+
+Corpus: Nox descarga 3 GB de pcaps de ciberseguridad de 2015 para alimentar
+la herramienta. Uso: contrastar lo que la herramienta cuenta contra la
+evidencia (tshark en segundo plano), buscar puntos ciegos y mejorar hasta
+que ante un pcap nuevo lo destripe mejor que nadie. tshark queda como
+evidencia en segundo plano; LookTheShark cuenta la historia.
+
+Archivos extraíbles: si la captura contiene archivos, la herramienta avisa
+"hay archivos que se pueden extraer", los lista numerados por nombre y peso
+y el usuario elige cuáles extraer. Orden: ejecutables arriba del todo,
+imágenes en medio, txt abajo normalmente.
+Ataques de red a identificar: ARP spoofing, DNS spoofing, DHCP rogue,
+y la familia completa que la evidencia permita, con confianza honesta.
+
+Velocidad: mejorar todo lo posible sin arriesgar datos. El tiburón no gana
+por rápido, sino por preciso. Historia en segundos, evidencia profunda
+detrás, y tardar demasiado cuenta como fallo.
+
+Principio: todo protocolo en claro debe ser legible como historia humana
+(correo, FTP, Telnet, HTTP, DNS...), con evidencia cruda y sin ruido.
+El pcap de Wally, con sus 3 correos, es el caso de alimentación y regresión.
+
+1. Instalación simple y efectiva: `install.sh` con venv, requirements y mensaje
+   "Run Looktheshark to get started now." — hecho y probado desde cero.
+2. Correo en claro: enseñar lo que se escribe en SMTP/IMAP/POP3
+   (remitente, destinatario, asunto y cuerpo con evidencia). Hoy el módulo de
+   credenciales solo pesca credenciales y direcciones sueltas.
+3. Falsos positivos y equipos falsos forzados: la herramienta debe ser honesta
+   con lo que un pcap es. El pcap puede mentir; la herramienta no. Niveles de
+   evidencia y confianza por hallazgo, sin afirmar identidad solo por IP/MAC.
+4. Nombre del equipo, no solo IP: resolver hostname desde la propia captura
+   (DHCP, mDNS, NBNS, LLMNR, DNS) y mostrarlo junto a la IP cuando exista.
+5. Narrativa por equipo: "este equipo, supuesto <nombre>, hace <acción>".
+   Autocompletado determinista desde la evidencia, sin IA: identidad supuesta,
+   comportamiento observado y contradicciones (ej. una Raspberry Pi que se
+   anuncia como impresora). Si la identidad y el comportamiento no cuadran,
+   decirlo.
+6. Pcap de Roberto `donde_esta_wally.pcap` (7.705 paquetes) con informe de
+   Nox como verdad conocida: intruso 192.168.40.107, MAC b8:27:eb:f9:2f:04,
+   supuesto IMPRESORA-02 (huella Linux ARM/Raspberry Pi), reconocimiento TCP,
+   ARP spoofing sobre .176, Telnet al switch sw-core, FTP con descarga de
+   plan_ampliacion.txt y exfiltración DNS en hexadecimal. Falsos positivos:
+   .14 monitorización, .108 PC-WALLY de Walter, .150 fallos FTP.
+   La herramienta debe pillar esa cadena al ejecutarla y no acusar a los
+   falsos. Fallo ya visto: sin tshark genera informe vacío sin avisar claro.
+7. Pcap complejo de Roberto: Nox se lo pedirá mañana para alimentar al tiburón.
+8. GUI/menú: elegir pcap sin teclear rutas. Lista numerada de capturas
+   encontradas en carpeta actual, Descargas y Escritorio, ordenadas por
+   fecha, con tamaño; número para elegir, ruta manual como respaldo,
+   arrastrar y soltar si la terminal lo permite, y últimos usados.
+   Con muchos pcaps (ej. 40): solo los 10 más recientes, buscador por trozo
+   de nombre que filtra y coloca, paginación y orden por fecha.
+
+## Estado 2026-12-16
+
+- Hecho: motor de historia `modules/story.py` (Scapy, sin tshark). Sin tshark
+  avisa y sigue solo con historia; si la captura no se puede leer, falla con
+  exit 2 y no genera informe vacio.
+- Hecho: correo SMTP legible (de/para/asunto/cuerpo), FTP/Telnet/HTTP/POP3/IMAP
+  legibles, credenciales en claro visibles.
+- Hecho: nombre de equipo desde DHCP (y mDNS/LLMNR/NBNS best-effort), narrativa
+  "supuesto X hace Y" con confianza, contradicciones identidad/comportamiento.
+- Hecho: caso Wally pillado entero al ejecutar la herramienta: IMPRESORA-02 /
+  Raspberry Pi, reconocimiento, ARP spoofing .2/.176, Telnet sw-core, FTP
+  plan_ampliacion.txt, exfiltracion DNS decodificada con codigo, 3 correos.
+  Falsos .14/.108/.150 no acusados; monitorizacion y fallos FTP explicados.
+- Hecho: selector de pcap en menu (10 recientes, fragmento de nombre, numero,
+  arrastrar/pegar ruta).
+- Tests: 55/55 (suite existente + `tests/test_story_wally.py`).
+- Pendiente: pcap complejo de Roberto (tarea 7); probar con tshark presente;
+  ultimos usados y paginacion fina del selector; IMAP/POP3 con cuerpo completo.
+
+9. Barra de carga real — hecho. Causa: tarea con total=1 y cap.load_packets()
+   bloqueante; la barra solo saltaba al final. Ahora se itera paquete a
+   paquete con conteo en vivo y paquetes/segundo (sin porcentaje falso, el
+   total no se conoce antes), fases visibles (historia, lectura, modulos
+   x/y, MITRE, informe) y progreso desactivado en terminal no interactiva.
+   Evidencia Wally: conteo 100→7705 paquetes a ~388/s, total 23s.
+   Tests 55/55.
+10. Pcap posiblemente sintético — hecho. `modules/synthetic.py`: heurística
+    determinista con señales y evidencia (IPs TEST-NET, dominios .example,
+    ISN repetidos, tiempos regulares, ventana TCP uniforme, TTL raros,
+    sin ruido de fondo, MAC inventadas, TCP perfecto, checksums). Sospecha
+    >=35/100 pregunta en interactivo "El pcap podria ser sintetico. Hacer
+    pruebas como si fuera un pcap real?": sí = análisis completo con informe
+    marcado; no = solo el resumen, sin módulos ni informe. CLI no
+    interactiva no bloquea: avisa, marca informe (md/html/json) y sigue.
+    Flag `--treat-as-real` fuerza sin preguntar, aviso conservado.
+    Evidencia Wally: sospecha alta 100/100 con 8 señales; captura con ruido
+    irregular de test no acusada. Tests 57/57.
+    Ajuste: sospecha 99-100 con al menos 5 señales independientes
+    coincidiendo = auditoría automática como si fuera real, sin preguntar
+    (quien prueba con un pcap 100% sintético quiere que lo audite igual);
+    informe sigue marcado con las señales. Cuidado ante fallo de la
+    heurística: 99-100 venido de pocas señales pesadas sigue preguntando,
+    y la banda 35-98 pregunta como antes. Criterio en
+    `modules/synthetic.decision()`. Evidencia: Wally 100/100, 8 señales,
+    decisión "auto"; caso límite 100 con 2 señales pregunta y un "no"
+    detiene. Tests 60/60.
+    Limitación honesta: detectar sintético es heurística, no prueba; un
+    generador cuidadoso puede no dispararla y una red real ordenada puede
+    sumar señales sueltas. Por eso pregunta, no sentencia.
+
+## Corpus beasts (5 pcaps sintéticos de GPT) — protocolo a ciegas
+- A ciegas: sintético 70/100 en los 5 (acierto, con señales). Solo pilló DNS
+  exfiltration (02). Se escaparon ARP (01), credenciales HTTP (03), beacon
+  TLS (04) y transferencia masiva HTTP (05). Historia inundada: ~350 correos
+  SMTP vacíos y HTTP repetitivo por pcap, 0 hallazgos en 4 de 5.
+- Arreglos: conflicto ARP también en requests y por IP con >=3 MAC;
+  credenciales HTTP POST; transferencia masiva HTTP agregada; beaconing
+  periódico por intervalos regulares a 443; SMTP sin correo resumido;
+  HTTP repetido agregado con contador.
+- Tras arreglo: los 5 patrones detectados por el motor de historia, test
+  nuevo tests/test_story_beasts.py, suite 65/65. Reejecución completa de 01:
+  1 hallazgo HIGH Conflicto ARP.
+- Limitaciones: historia aún larga en redes con muchos equipos (~390 líneas);
+  identidad por MAC puede mezclar IPs si el generador reutiliza MAC;
+  beaconing es patrón, no prueba de C2; corpus en corpus/beasts/, no subir.
+
+## Pcaps reales de peso + lectura unica compartida — 2026-12-16
+- botnet-capture-20110816-sogou (18 MB, 20.663 paquetes, 2011): antes 105 s,
+  sintético 35/100 acusado (falso positivo: ráfagas 0 ms, TTL de tránsito,
+  sin ruido por captura filtrada) e historia inundada de GET de imágenes.
+  Ahora 21 s, sintético 10/100 sin acusar, historia 17 líneas agregada por
+  host. Sin hallazgos de historia: cuenta navegación Sogou/Baidu/Google y
+  descarga de ejecutable; el carácter botnet no se demuestra solo con eso.
+- snort.log_0 (42 MB, 191.309 paquetes, 24 h de 2015): antes >8 min sin
+  terminar (sintético 50,7 s + historia 55,3 s + pyshark). Ahora 120 s
+  completos, sintético 0/100, historia 126 líneas. Beaconing 31→9 y
+  exfiltración DNS falsa a google.com eliminada; queda la real a pwned.se
+  (497 consultas). POP3 con correo en tshark aún sin cuerpo en historia.
+- snort.log_1 (40 MB, 140.943 paquetes, 24 h de 2015): ahora 93 s,
+  sintético 0/100, historia 355 líneas, beaconing 33→12, 2 correos leídos.
+- Bug encontrado: pyshark FileCapture reportaba len 0 tras iterar, así que
+  los módulos se saltaban en silencio ("tshark ilegible"). Arreglado.
+- Lectura única: `modules/capture.py` lee una vez con Scapy clasificando en
+  cubos protocolo/equipo/puerto, con contraste de conteo (bucketed==total);
+  historia y sintético trabajan sobre esa lista. tshark una sola pasada en
+  modo fields con solo los campos que los módulos leen, en vez de disección
+  pyshark completa. Segunda pasada de contraste: verify() de cubos.
+- Tiempos antes→después (comando completo --deep --mitre): Wally 26→8 s,
+  bestia 01 75→15 s, botnet 105→21 s, snort_0 >480 s sin terminar→120 s,
+  snort_1 sin medir completo antes→93 s. Análisis interno Wally 20,5→2,7 s.
+- Sintético: señales débiles solas (tiempos/TTL/sin ruido) ya no acusan;
+  hace falta al menos una señal fuerte. Wally sigue 100/100 auto y las
+  bestias 70/100.
+- Tests: 68/68 (65 + tests/test_capture_shared.py).
+- Limitaciones: la lectura Scapy de 191k paquetes sigue costando ~54 s, es
+  el cuello de botella; historia de snort_1 aún 355 líneas; beaconing sigue
+  siendo patrón con falsos posibles en servicios periódicos legítimos;
+  POP3/IMAP sin cuerpo completo.
+
+## Update completa 2026-12-16 (ingles, resumen, agregacion)
+- Wally primero: historia intacta tras lectura unica (cadena, 3 correos,
+  falsos honestos, sintetico 100 auto), 9,7 s pared / 5,2 s analisis.
+- Barra con ETA honesto por bytes/tamano y velocidad, marcada estimacion.
+- Archivos extraibles: aviso y lista numerada nombre/peso/hash, ejecutables
+  arriba, imagenes en medio, txt abajo; CLI --list-files,
+  --extract-files [1,3|all], --extract-dir; interactivo elige numeros.
+  Extraccion segura: nombre saneado, sin bit ejecutable, nada se ejecuta.
+  Wally lista 88 archivos (packet-based + tshark export-objects).
+- Ataques: ARP spoofing por patron (3+ sospecha media, decenas confirmado,
+  conflicto MAC), DNS spoofing (respuestas contradictorias / no solicitadas),
+  DHCP rogue (varios servidores misma transaccion), cada hallazgo con
+  alternativa legitima. POP3/IMAP con cuerpo legible.
+- TODO el output en ingles profesional; el contenido capturado conserva su
+  idioma original.
+- Resumen blacklist al principio: SUMMARY - DEVICES TO WATCH, una linea por
+  equipo con nombre supuesto, IP/MAC, frase y nivel
+  DANGEROUS/SUSPICIOUS/NORMAL. En Wally solo IMPRESORA-02 peligrosa.
+- Agregacion con umbral de Nox: hasta 10 repeticiones detalle individual;
+  mas de 10, una linea "All these devices expose credentials (xN)" o
+  equivalente, con contador, lista de equipos y contexto legitimo una vez.
+  Aplica a MITRE, modulos e informe.
+- Output Wally: 3.981 -> 1.163 lineas; informe 3.103 -> 653 lineas.
+  Bestia 01: 1.075 lineas, ARP spoofing detectado, 18,3 s pared.
+- Tests: 77/77 (68 + test_update_files_attacks.py).
+- Limitaciones: ETA es estimacion por bytes; archivos FTP pasivo sin
+  puerto 20 dependen de tshark; DNS spoofing no dice cual respuesta es la
+  legitima sin MAC del servidor; resumen clasifica por patrones de la
+  historia, no por veredicto externo.
