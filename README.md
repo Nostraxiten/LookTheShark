@@ -1,4 +1,4 @@
-# LookingTheShark
+# Looktheshark
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
@@ -15,78 +15,103 @@
 
 ## Overview
 
-**LookingTheShark** is a network digital forensics (DFIR) analysis framework designed to automate the transformation of raw traffic captures (.pcap and .pcapng files) into structured, readable reports.
+**Looktheshark** translates network captures (.pcap and .pcapng) into a readable story. It does not dump packets at you. It tells you which devices were on the network, what each one did, what does not add up, and what is worth looking at first, with the evidence next to every claim.
 
-The tool reads network packets, reconstructs sessions, maps anomalous behavior against MITRE ATT&CK framework techniques, and provides a comparison (diff) engine to contrast baseline behavior captures against potential security incidents.
+The pcap can lie. Looktheshark does not: every finding carries its evidence, a confidence level, and the legitimate alternative when one exists. What it cannot translate, it counts and names. Nothing passes in silence.
 
----
+All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-## Workflow and Capture Processing
+## What you get
 
-The application processes network captures through a sequential pipeline backed by extraction tools and local engines:
+### Summary first: devices to watch
 
-```mermaid
-graph TD
-    A[PCAP / PCAPNG File] --> B[Reading Engine tshark / pyshark]
-    B --> C[Main Orchestrator: lookingtheshark.py]
-    
-    subgraph Modular Analysis Suite
-        C --> D1[IP & Host Mapping]
-        C --> D2[DNS Tunneling & DGA]
-        C --> D3[TLS / SSL Audit]
-        C --> D4[File Extraction & Magic Bytes]
-        C --> D5[C2 Beaconing Detection]
-        C --> D6[Plaintext Credential Extraction]
-    end
-    
-    D1 & D2 & D3 & D4 & D5 & D6 --> E[Local Offline Reputation Filter]
-    E --> F[MITRE ATT&CK Tactics Mapper]
-    
-    F --> G[Optional Diff Comparison Engine]
-    G --> H[Report Generator]
-    
-    H --> H1[Rich Interactive Terminal]
-    H --> H2[HTML Report with IP Anonymizer]
-    H --> H3[JSON / Markdown Structures]
+Every run opens with a one-line-per-device summary, split into **DANGEROUS**, **SUSPICIOUS** and **NORMAL**, with the supposed device name, IP/MAC, and what it did in one phrase. An auditor decides in ten seconds where to look. Full detail follows, aggregated without duplicates.
+
+### The capture story
+
+Device by device, in plain language: who talks to whom, what it asks, what it answers. Cleartext protocols are read as stories, not fields:
+
+- Mail: SMTP, POP3 and IMAP with subject and body when the capture contains them.
+- FTP, Telnet, HTTP and DNS with the actual commands, paths, credentials and answers.
+- DHCP, ARP, ICMP and SNMP with identity, contradictions and monitoring patterns.
+
+Device identity is supposed, never asserted: announced name plus IP/MAC, completed deterministically from the evidence (DHCP fingerprint, OUI, behaviour). When identity and behaviour contradict each other (a "printer" that scans the network and logs in by Telnet), the contradiction is flagged with confidence. No generative AI inside the tool: same capture, same story.
+
+### Aggregation, not spam
+
+The same finding repeated is a pattern, not fifty findings. Up to 10 repeats keep individual detail; beyond that, one aggregated line with a counter and the device list, and a note that there is more in the full-data Markdown. MITRE mapping works the same way: one explanation per technique, with counter and devices.
+
+### The full-data Markdown
+
+At the end of every run, Looktheshark writes `<output>-full.md` with 100% of the data, repeats included: uncut story, pre-aggregation findings, every extractable file, and every packet on its own line with its classification or named as not translated. The normal output is the readable cut; the giant is there when you need everything. `--no-full-report` turns it off.
+
+### Protocol coverage, nothing in silence
+
+A `PROTOCOL COVERAGE` section lists every protocol present with packet count, devices, state (readable, encrypted, counted) and an example. Translators exist per family:
+
+- Authentication: Kerberos, LDAP/LDAPS, RADIUS, TACACS+.
+- Mail: SMTP, SMTPS, IMAP, IMAPS, POP3.
+- Web: HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC.
+- Encryption: TLS 1.2, TLS 1.3, QUIC, SSH, IPsec. Encrypted traffic is counted as encrypted, with version and SNI when visible. Content is never invented.
+- Files and directory: SMB2/3, NFS, FTP, SFTP.
+- Databases: MySQL, PostgreSQL, Redis, MongoDB, with cleartext queries and commands.
+- Infrastructure: DNS, DHCP, NTP, SNMP, Syslog.
+- IoT and industrial: MQTT, CoAP, AMQP, Modbus TCP, DNP3, OPC UA, BACnet.
+- Routing and media: BGP, OSPF, VRRP, SIP, RTP, RTCP, STUN.
+- Tunnels: GRE, VXLAN, Geneve, WireGuard, OpenVPN. Readable tunnel interiors are re-narrated; encrypted interiors are counted.
+
+Parsers validate structure before claiming a protocol: a known port with broken structure is named `malformed` with the reason and the readable evidence, at low confidence. Unknown traffic is counted by port and protocol under `PRESENT BUT NOT TRANSLATED BY THE STORY ENGINE`.
+
+### Extractable files
+
+When a capture carries files, Looktheshark says so and lists them numbered, with name, size and hash: executables first, images in the middle, text files last. Pick numbers interactively, or from the CLI with `--list-files` and `--extract-files 1,3` (or `all`). Extraction is safe: sanitised names, no executable bit, nothing is ever executed.
+
+### Network attacks, honest confidence
+
+ARP spoofing, DNS spoofing and DHCP rogue are detected by pattern, each with confidence, evidence and the legitimate alternative (failover, migration, conflict). Cleartext credentials are visible by default in your own labs; redaction is optional, never forced.
+
+### Covert channels and decryption
+
+Looktheshark hunts what does not belong: anomalous readable text in rare protocols, constant identifiers among random ones, experimental options, orderable fragments, hex tokens decoded wherever they appear, DNS labels reassembled across identities, IP fragments reassembled forwards and backwards, header fields (IP ID, TTL, TCP window) and timing as channels.
+
+When the XOR key is inside the capture itself, it decrypts and shows the evidence. Without a key in the capture, the channel is counted as encrypted without a key. Nothing is invented.
+
+### Flag candidates: real and decoy
+
+Flags are captured, decrypted and decoded, all of them, none hidden. The summary separates real from decoy with evidence:
+
+```text
+FLAG CANDIDATES
+  possible lab flags: 4
+  real flags: 1
+  decoys: 3
+  real flag: FLAG{...}
+  decoy content: FLAG{...}; FLAG{...}; FLAG{...}
 ```
 
----
+### Synthetic capture detection
 
-## Key Features
+Looktheshark scores how synthetic a capture looks (0-100) from independent signals with evidence: documentation IPs, laboratory DNS names, repeated initial sequence numbers, overly regular timing, uniform windows and TTLs, no background noise. Above the threshold it asks whether to audit it as if it were real; near-total suspicion with many independent signals audits automatically with the warning kept in the report. `--treat-as-real` skips the question. It is a heuristic with evidence, not proof: a laboratory capture can look real and a real one can look tidy.
 
-*   **Modular Structured Analysis:** Integrates 12 independent modules to audit hosts, protocols, network layer behavior, and credentials.
-*   **Advanced Network Heuristics:** Local algorithms to detect C2 beaconing patterns, domain generation algorithm (DGA) queries, and DNS tunneling techniques.
-*   **Object Extraction and Signature Validation:** Extracts files embedded in TCP streams and validates discrepancies between their declared extension and the magic bytes of the header.
-*   **MITRE ATT&CK Mapping:** Identifies suspicious behavior and directly associates it with attack tactic and technique identifiers.
-*   **Change Detection (Diff Engine):** Compares two network captures to quickly and assertively isolate behavioral changes.
-*   **Built-in Privacy:** Allows anonymizing the real IP addresses of the final report by replacing them with consistent aliases during export.
+### Speed
 
----
+A native frame reader parses only the headers it needs and keeps payloads for TCP/UDP and unknown protocols; tshark runs in streaming mode as background evidence when available, with a Scapy fallback. Measured on the bench corpus: a 7,705-packet lab case in about 3 seconds, 100k packets in about 33 seconds, 500k packets in about 104 seconds, and a real 240k-packet spoofing capture in about 86 seconds. A progress bar shows bytes read, total size and speed, with the ETA marked as an estimate.
 
-## System Requirements
+## Installation
 
-*   **Environment:** Python 3.8 or higher.
-*   **System Requirement:** **tshark (Wireshark)** must be installed and properly configured in the system's execution PATH.
-*   **Python Dependencies:** Detailed in `requirements.txt` (includes `pyshark` and `rich` for terminal rendering).
-
----
-
-## Installation and Deployment
-
-### 1. Clone the repository
 ```bash
-git clone https://github.com/nostraxiten/LookTheShark.git
+git clone https://github.com/Nostraxiten/LookTheShark.git
 cd LookTheShark
-```
-
-### 2. Install everything
-```bash
 ./install.sh
 ```
 
-The installer checks that Python 3 exists, creates the virtual environment,
-installs the requirements inside it, and tells you how to start. If you
-prefer to do it by hand:
+The installer checks that Python 3 exists, warns if tshark is missing, creates the virtual environment, installs the requirements inside it, and prints:
+
+```text
+Run Looktheshark to get started now.
+```
+
+By hand, if you prefer:
 
 ```bash
 python3 -m venv .venv
@@ -94,99 +119,89 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> [!IMPORTANT]
-> Verify that running `tshark -v` responds correctly in your terminal before launching the application.
+tshark (Wireshark) is recommended and used as background evidence when present; without it, the story engine still runs on the native reader and Scapy.
 
-When the requirements are in, the installer prints:
+## Usage
 
-```text
-Run Looktheshark to get started now.
-```
+Interactive menu, with a pcap picker (10 most recent captures, filter by name fragment, or paste a path):
 
----
-
-## Usage Guide
-
-### Assisted Mode (Interactive)
-Run the tool without arguments or invoking the menu to use the visual terminal interface:
 ```bash
 python lookingtheshark.py
 ```
-*This mode allows you to dynamically select the capture, analysis modules, and output formats.*
 
----
+Full analysis from the CLI:
 
-### Command Line Mode (Direct)
-
-#### Full Analysis of a Capture File
 ```bash
-python lookingtheshark.py --file malware.pcapng --modules ip_hosts,dns,tls,heuristics --deep --mitre --format html
+python lookingtheshark.py --file capture.pcap --deep --mitre --format md
 ```
 
-#### Compare Two Captures (Baseline vs. Incident Mode)
+Compare two captures, baseline against incident:
+
 ```bash
 python lookingtheshark.py --diff baseline.pcap incident.pcap
 ```
 
----
+List and extract files carried by a capture:
 
-### CLI Options Table
+```bash
+python lookingtheshark.py --file capture.pcap --list-files
+python lookingtheshark.py --file capture.pcap --extract-files 1,3
+```
 
-| CLI Argument | Type / Format | Description |
-| :--- | :---: | :--- |
-| `--file <path>` | Text | Network PCAP/PCAPNG file to analyze. |
-| `--modules <list>` | Text | Modules to run, comma-separated. |
-| `--deep` | Flag | Enables advanced search heuristics (Beaconing, DGA, Exfiltration). |
-| `--mitre` | Flag | Associates findings with MITRE ATT&CK techniques. |
-| `--anonymize` | Flag | Replaces IPs with aliases (e.g. Host-A, Host-B) in the report export. |
-| `--treat-as-real` | Flag | If the capture looks synthetic, run the full analysis without asking. The warning stays in the output and the report. Without the flag, interactive runs ask "the pcap could be synthetic, run tests as if it were real?" and a no stops after the synthetic summary. |
-| `--format <format>` | Text | Report output formats (supports `md`, `json`, `html`). |
-| `--diff <file1> <file2>` | Dual path | Performs a behavioral comparison between two captures. |
-| `--whitelist-ips <path>` | File | Specifies a list of IPs to ignore during analysis heuristics. |
+| Option | Description |
+| :--- | :--- |
+| `--file <path>` | .pcap/.pcapng file to analyze |
+| `--modules <list>` | Modules to run, comma-separated |
+| `--deep` | Behavioural heuristics (beaconing, DGA, exfiltration) |
+| `--mitre` | MITRE ATT&CK mapping, aggregated per technique |
+| `--format <format>` | Report formats: `md`, `json`, `html`, comma-combinable |
+| `--output <path>` | Base path for the generated report, without extension |
+| `--diff <a> <b>` | Compare two captures |
+| `--anonymize` | Replace IPs with host-A, host-B in the report |
+| `--treat-as-real` | Audit a synthetic-looking capture without asking; the warning stays |
+| `--list-files` | List extractable files, numbered, with hash |
+| `--extract-files [selection]` | Extract files by number (`1,3`, `2-4`) or `all` |
+| `--extract-dir <dir>` | Folder for extracted files; nothing is executed |
+| `--no-full-report` | Skip the full-data Markdown; generated by default |
+| `--menu` | Interactive menu mode |
 
----
-
-## Repository Structure
-
-The framework follows a modular component organization:
+## Repository structure
 
 ```text
 LookTheShark/
-├── lookingtheshark.py           # Main application entrypoint
-├── requirements.txt            # List of dependencies
-├── README.md                   # General information document
-├── modules/                    # Framework core and forensic modules
-│   ├── __init__.py             # Datastruct definitions (Finding, etc.)
-│   ├── ip_hosts.py             # Network host and IP analysis
-│   ├── protocols.py            # Transport and application protocol breakdown
-│   ├── dns_analysis.py         # DNS, DGA, and tunneling analysis
-│   ├── file_extraction.py      # Object extractor and magic byte validation
-│   ├── os_fingerprint.py       # Remote OS fingerprinting
-│   ├── tls_analysis.py         # TLS session audit and analysis
-│   ├── credentials_plain.py    # Plaintext password and data detector
-│   ├── layer2_anomalies.py     # Layer 2 anomaly detection (ARP/MAC)
-│   ├── behavior_heuristics.py  # Beaconing and interval algorithms
-│   ├── reputation_offline.py   # Local reputation lookup
-│   ├── mitre_mapping.py        # MITRE tactics mapper
-│   ├── diff_engine.py          # Capture comparator (Diff)
-│   └── report_builder.py       # Report file compiler
-├── data/                       # Offline databases and reputation feeds
-├── ui/                         # Terminal rendering classes (Rich)
-├── templates/                  # Jinja2 rendering templates for HTML
-└── tests/                      # Test PCAP captures
+├── lookingtheshark.py        # Main entrypoint and CLI
+├── install.sh                # Installer: checks Python, creates .venv
+├── requirements.txt
+├── modules/
+│   ├── frames.py             # Native frame reader, payload retention
+│   ├── capture.py            # Single shared capture read
+│   ├── story.py              # Capture story engine
+│   ├── protocol_story.py     # Protocol family translators and coverage
+│   ├── synthetic.py          # Synthetic capture scoring with evidence
+│   ├── covert.py             # Covert channel hunt and XOR decryption
+│   ├── extractable.py        # Extractable files: list and safe extraction
+│   ├── full_report.py        # Full-data Markdown, 100% of the data
+│   ├── credentials_plain.py  # Cleartext credential detection
+│   ├── dns_analysis.py       # DNS, DGA, tunneling and exfiltration
+│   ├── layer2_anomalies.py   # ARP/MAC anomalies and spoofing patterns
+│   ├── behavior_heuristics.py# Beaconing and interval analysis
+│   ├── tls_analysis.py       # TLS session audit
+│   ├── file_extraction.py    # Object extraction and magic bytes
+│   ├── mitre_mapping.py      # MITRE ATT&CK mapping, aggregated
+│   ├── diff_engine.py        # Capture comparison
+│   └── report_builder.py     # Report compiler
+├── ui/                       # Terminal interface and pcap picker
+└── tests/                    # Test suite
 ```
 
----
+## Offline reputation
 
-## Offline Reputation Lookups
+The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and Looktheshark loads them on the next run.
 
-To perform reputation validations without sending network packets externally, the `reputation_offline` module searches for plain text files with a `.txt` extension in the `data/reputation_feeds/` path.
+## Tests
 
-> [!TIP]
-> You can download public IOC feeds (such as Feodo Tracker's C2 IP lists) and place them in this folder for LookingTheShark to load them locally.
+```bash
+.venv/bin/python -m pytest tests/ -q
+```
 
----
-
-## Disclaimer
-
-This framework is designed exclusively for digital forensic investigation, authorized audits, and defensive Blue Teaming activities. The author assumes no responsibility for malicious use, unauthorized network interception, or privacy violations committed by third parties using this code.
+The suite covers the story engine against lab cases with known ground truth, synthetic detection, protocol families, covert channels with synthetic cases of its own, flag candidates with decoys, aggregation limits and the full-data report.
