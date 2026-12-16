@@ -12,6 +12,7 @@ import argparse
 import time
 import json
 import asyncio
+import shutil
 from typing import List, Optional
 
 # Python 3.14+ compatibility:
@@ -33,10 +34,9 @@ if not hasattr(asyncio, "set_child_watcher"):
     asyncio.SafeChildWatcher = _CompatibilityChildWatcher
 
 try:
-    import pyshark
+    import pyshark  # optional extra (requirements-full.txt)
 except ImportError:
-    print("[ERROR] pyshark not installed. Run: pip install -r requirements.txt")
-    sys.exit(1)
+    pyshark = None  # core engine does not need it; tshark fields pass is used
 
 try:
     from rich.console import Console
@@ -99,7 +99,8 @@ def load_capture(filepath: str, console: Console, progress=None, task_id=None) -
     try:
         packets = modules.capture.tshark_packets(filepath)
     except Exception as e:
-        console.print(f"  [bold red][FAIL] Error reading capture:[/] {e}")
+        if "limited mode" not in str(e):
+            console.print(f"  [bold red][FAIL] Error reading capture:[/] {e}")
         return []
     if progress is not None and task_id is not None:
         elapsed = max(time.perf_counter() - started, 0.001)
@@ -167,10 +168,14 @@ def run_analysis(
 
         packets = load_capture(pcap_path, console, progress, parse_task)
         if not packets:
-            progress.print("  [bold yellow][!] tshark unavailable or capture unreadable by pyshark: "
-                           "continuing with the story engine only (Scapy). "
-                           "The remaining modules will not run.[/]")
-            capture_info = {"name": os.path.basename(pcap_path), "packets": "no tshark",
+            progress.print("  [bold yellow][!] Limited mode: tshark not found. "
+                           "Story, synthetic check, covert hunt, flags and the "
+                           "full-data Markdown still run on the built-in engine. "
+                           "tshark-backed modules are skipped, not silent. "
+                           "Install tshark (Wireshark) for better precision.[/]")
+            shared = config.get("shared_capture")
+            capture_info = {"name": os.path.basename(pcap_path),
+                            "packets": len(shared.packets) if shared else "no tshark",
                             "duration": "Unknown", "path": pcap_path,
                             "synthetic_assessment": config.get("synthetic_assessment")}
             config["capture_info"] = capture_info
@@ -320,6 +325,10 @@ def main():
     console = Console(theme=SHARK_THEME, force_terminal=args.color if args.color else None)
 
     show_banner(console)
+    if shutil.which("tshark") is None:
+        console.print("  [bold yellow][!] Limited mode: tshark not found. "
+                      "Looktheshark still runs (story, synthetic, covert, flags, "
+                      "full-data Markdown); tshark is recommended for better precision.[/]")
 
     # ── Global configuration ───────────────────────────
     whitelist = []

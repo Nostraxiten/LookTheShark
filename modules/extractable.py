@@ -151,8 +151,11 @@ def collect_tshark(pcap_path, buckets=None):
     Each export is a full tshark pass over the capture, so protocols whose
     ports never appear are skipped instead of rescanning for nothing.
     """
+    import shutil
     import subprocess
     import tempfile
+    if shutil.which("tshark") is None:
+        return []  # limited mode: built-in collection still runs
     protos = ["http", "smb", "tftp", "imf"]
     if buckets:
         tcp_ports = set(buckets.get("tcp_port", {}))
