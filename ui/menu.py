@@ -186,6 +186,26 @@ def select_modules(console: Console) -> Optional[list]:
     return ids
 
 
+def prompt_presentation(console: Console) -> str:
+    """Asks how to present the analysis, before the scan runs.
+
+    Legacy is the old separated-sections layout; new is the flowing
+    summary-first story. Same data either way.
+    """
+    console.print()
+    console.print(f"  [bold white]Presentation:[/]")
+    console.print(f"   [bold cyan][1][/] New - summary first, story by device")
+    console.print(f"   [bold cyan][2][/] Legacy - separated sections, as before")
+    console.print()
+
+    try:
+        option = Prompt.ask("  [bold cyan]>[/]", console=console, default="1")
+    except (KeyboardInterrupt, EOFError):
+        return "new"
+
+    return "legacy" if option.strip() in ("2", "legacy", "l") else "new"
+
+
 def prompt_export_format(console: Console) -> Optional[str]:
     """Asks for the report export format."""
     console.print()

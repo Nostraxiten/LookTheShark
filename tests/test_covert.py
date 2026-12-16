@@ -349,3 +349,65 @@ def test_flag_candidates_summary_real_vs_decoys():
     assert "FLAG{0000000000000" in text
     assert "FLAG{go0dtry_not_hex_at_all_99}" in text
     assert "FLAG{NOPE" in text
+
+
+def test_plausible_flag_rejects_xor_gibberish():
+    from modules.covert import _plausible_flag
+    # Invented by XORing real traffic in a real spoof capture.
+    assert not _plausible_flag("wz{wpr}")
+    assert not _plausible_flag("c6{PT2}")
+    assert not _plausible_flag("Utcp_tsaMgweIc{iEomAkCQ}")
+    # True flags from the labs keep passing.
+    assert _plausible_flag("FLAG{60ce252d862ad2406d6c270ad26ca646}")
+    assert _plausible_flag("WALLY{r4y4s_r0j4s_y_bl4nc4s}")
+    assert _plausible_flag(
+        "FLAG{ntp_extension_fields_are_easy_to_overlook_7c91}")
+    assert _plausible_flag("FLAG{synthetic_covert_hunt_works}")
+
+
+def test_real_capture_constant_token_does_not_invent_flags():
+    # Spoof-capture pattern: a constant token in known discovery
+    # traffic (mDNS/5353, Spotify Connect/57621) plus random-looking
+    # payloads elsewhere. XORing them must not affirm flags in a
+    # capture that does not look synthetic.
+    packets = []
+    for i in range(12):
+        packets.append(frame(udp=5353, when=1000 + i,
+                             payload=b"SpotUdp0" + urandom(48)))
+        packets.append(frame(udp=57621, when=2000 + i,
+                             payload=b"SpotUdp0" + urandom(48)))
+    for i in range(12):
+        packets.append(frame(udp=9999, when=3000 + i,
+                             payload=urandom(64)))
+    findings = hunt(packets)  # not synthetic: strict
+    assert not [f for f in findings if f["kind"] == "xor_decrypted"]
+    assert not [f for f in findings if f.get("flag_text")]
+    # Known discovery ports are not constant-identifier news either.
+    assert not [f for f in findings
+                if f["kind"] == "constant_identifier"
+                and f["proto"] in ("UDP/5353", "UDP/57621")]
+
+
+def test_weak_key_flag_needs_synthetic_or_strong_evidence():
+    # Constant identifier as key + plausible flag: affirmed only
+    # when the capture looks synthetic; in a real-looking capture
+    # the same shape is counted, not claimed as a flag.
+    _rng2 = random.Random(1)
+    key = b"K7X9"
+    plaintext = b"FLAG{constant_token_key_flag_ok}"
+    packets = []
+    for i in range(6):
+        packets.append(frame(udp=9999, when=1000 + i,
+                             payload=b"K7X9" + _rng2.randbytes(40)))
+    chunks = [plaintext[i:i + 9]
+              for i in range(0, len(plaintext), 9)]
+    for i, chunk in enumerate(chunks):
+        packets.append(frame(
+            udp=9999, when=2000 + i,
+            payload=b"K7X9" + bytes([i + 1]) + xor(chunk, key)
+            + _rng2.randbytes(20)))
+    strict = hunt(packets)
+    assert not [f for f in strict if f.get("flag_text")]
+    lab = hunt(packets, synthetic_suspect=True)
+    assert any(f.get("flag_text") ==
+               "FLAG{constant_token_key_flag_ok}" for f in lab)

@@ -320,3 +320,14 @@ Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
   agregado por emisor, sonda ARP 0.0.0.0 DAD no es spoofing, .example
   pesa menos en sintético. Tests 125/125, regresión Wally/lab/task2 OK.
   Outputs y tabla en ~/workspace/your_files/regalos/.
+- Presentación legacy/nueva (2026-12-16): antes del escaneo se elige
+  en menú interactivo o con --presentation legacy|new (defecto new).
+  Legacy recupera secciones separadas ==== resumen/historia/flags/
+  cobertura/hallazgos/MITRE/archivos sin perder datos; pantallas
+  estrechas (Termux) envuelven líneas cortas sin romper flags.
+  Endurecimiento anti falsos positivos del spoof real: XOR solo
+  afirma flag completa plausible (fuera wz{wpr}, c6{PT2},
+  Utcp_tsaMgweIc{iEomAkCQ}), clave fuerte o captura sintética, y
+  tokens constantes de descubrimiento (mDNS/5353, Spotify/57621)
+  no son clave. Spoof real ya sin FLAG CANDIDATES ni XOR inventado;
+  Wally/lab/task2 flags intactas. Tests 139/139.

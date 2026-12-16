@@ -48,7 +48,11 @@ except ImportError:
 
 from ui.theme import SHARK_THEME, SEPARATOR
 from ui.banner import show_banner
-from ui.menu import prompt_file, select_modules, prompt_export_format, MENU_ITEMS
+from ui.menu import (prompt_file, select_modules, prompt_export_format,
+                     prompt_presentation, MENU_ITEMS)
+from ui.presentation import (normalize_presentation, render_story,
+                             render_findings, render_files,
+                             display_width)
 
 # ── Import modules ────────────────────────────────────
 from modules import Finding, aggregate_findings, reset_raw_findings, raw_findings
@@ -149,11 +153,18 @@ def run_analysis(
         shared = config.get("shared_capture")
         if shared is not None:
             try:
-                result = modules.story.analyze_packets_detailed(shared.packets)
+                result = modules.story.analyze_packets_detailed(
+                    shared.packets,
+                    synthetic_suspect=bool(
+                        (config.get("synthetic_assessment") or {})
+                        .get("suspect")))
                 story_text, story_findings = result["story_text"], result["findings"]
                 config["story_text"] = story_text
                 config["story_full_text"] = result["full_text"]
-                for line in story_text.splitlines():
+                for line in render_story(
+                        story_text,
+                        config.get("presentation", "new"),
+                        display_width(console)):
                     progress.print("  " + line.replace("[", "(").replace("]", ")") if line else "")
             except Exception as e:
                 config["story_error"] = str(e); story_findings = []
@@ -180,6 +191,14 @@ def run_analysis(
                             "synthetic_assessment": config.get("synthetic_assessment")}
             config["capture_info"] = capture_info
             config["findings_raw"] = raw_findings() or list(all_findings)
+            if normalize_presentation(
+                    config.get("presentation", "new")) == "legacy":
+                for line in render_findings(
+                        aggregate_findings(all_findings), "legacy",
+                        display_width(console)):
+                    progress.print(
+                        "  " + line.replace("[", "(").replace("]", ")")
+                        if line else "")
             return all_findings, capture_info
 
         duration = "Unknown"
@@ -229,6 +248,13 @@ def run_analysis(
 
         all_findings = aggregate_findings(all_findings)
         config["findings_raw"] = raw_findings() or list(all_findings)
+        if normalize_presentation(
+                config.get("presentation", "new")) == "legacy":
+            for line in render_findings(all_findings, "legacy",
+                                        display_width(console)):
+                progress.print(
+                    "  " + line.replace("[", "(").replace("]", ")")
+                    if line else "")
         # MITRE Mapping at the end
         if "mitre" in selected_modules or config.get("mitre_mode"):
             mitre_task = progress.add_task("[cyan]Mapping MITRE ATT&CK...", total=None, status="")
@@ -315,6 +341,12 @@ def main():
                         help="Extract files by number (e.g. 1,3 or 2-4) or all")
     parser.add_argument("--extract-dir", default="looktheshark_extracted",
                         help="Folder for extracted files (nothing is executed)")
+    parser.add_argument("--presentation", choices=["new", "legacy"],
+                        default=None,
+                        help="How to present the analysis: new (summary "
+                             "first, story by device; default) or legacy "
+                             "(old separated sections). Interactive mode "
+                             "asks before the scan")
     parser.add_argument("--no-full-report", action="store_true",
                         help="Do not generate the full-data Markdown "
                              "(100%% of the data, repeats included); "
@@ -346,6 +378,7 @@ def main():
         "format": args.format,
         "output_base": args.output or "report_capture",
         "full_report": not args.no_full_report,
+        "presentation": normalize_presentation(args.presentation),
     }
     reset_raw_findings()
 
@@ -374,6 +407,8 @@ def main():
         if "heuristics" in mods: config["deep_mode"] = True
         if "mitre" in mods: config["mitre_mode"] = True
 
+        if args.presentation is None:
+            config["presentation"] = prompt_presentation(console)
         export_fmt = prompt_export_format(console)
         if export_fmt:
             config["format"] = export_fmt
@@ -445,7 +480,10 @@ def main():
         console.print(f"  [dim]Could not look for extractable files: {e}[/]")
     if files or args.list_files:
         console.print(SEPARATOR)
-        for line in modules.extractable.format_list(files).splitlines():
+        for line in render_files(
+                modules.extractable.format_list(files),
+                config.get("presentation", "new"),
+                display_width(console)):
             console.print("  " + line.replace("[", "(").replace("]", ")"))
     selection = args.extract_files
     if files and selection is None and console.is_terminal and sys.stdin.isatty():
