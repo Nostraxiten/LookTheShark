@@ -51,7 +51,8 @@ def _packet_lines(packets):
             endpoints = f"{src}:{fr.udp_sport} -> {dst}:{fr.udp_dport}"
         else:
             endpoints = f"{src} -> {dst}"
-        key = (fr.tcp_sport, fr.tcp_dport, fr.udp_sport, fr.udp_dport,
+        key = (fr.tcp_sport, fr.tcp_dport, fr.tcp_flags,
+               fr.udp_sport, fr.udp_dport,
                fr.ip_proto, fr.ip6_next, fr.eth_type, fr.payload)
         info = cache.get(key, False)
         if info is False:
@@ -63,7 +64,8 @@ def _packet_lines(packets):
             status = "counted"
             detail = ""
         elif info:
-            what = info["proto"] + ("" if info.get("valid", True)
+            what = info["proto"] + (" (probe only)" if info.get("probe")
+                                    else "" if info.get("valid", True)
                                     else " (malformed)")
             status = info["status"]
             detail = info["detail"]

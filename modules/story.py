@@ -209,6 +209,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     untranslated = Counter()
     proto_events = []  # (when, mac, src, dst, proto, status, detail, client)
     coverage = {}      # proto -> [packets, status, examples, devices]
+    coverage_events = []  # (info, src_mac, flow_key); aggregated after
+    # the pass, once it is known which flows a payload/response confirmed
     # Anomalous-text hunt: readable text where it does not belong
     # (rare/unknown protocol, isolated packet, flag-shaped token).
     anomaly_candidates = []
@@ -347,31 +349,39 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         src_ip = fr.ip_src or fr.ip6_src
         dst_ip = fr.ip_dst or fr.ip6_dst
         if info and src_ip:
+            if fr.tcp_sport >= 0:
+                flow_key = ("tcp", tuple(sorted(
+                    [(src_ip, fr.tcp_sport), (dst_ip, fr.tcp_dport)])),
+                    info["proto"], info.get("service_port"))
+            elif fr.udp_sport >= 0:
+                flow_key = ("udp", tuple(sorted(
+                    [(src_ip, fr.udp_sport), (dst_ip, fr.udp_dport)])),
+                    info["proto"], info.get("service_port"))
+            else:
+                flow_key = ("ip", tuple(sorted([src_ip, dst_ip])),
+                            info["proto"], info.get("service_port"))
+            coverage_events.append((info, src_mac, flow_key))
             display = info["proto"] if info.get("valid", True) \
                 else f"{info['proto']} (malformed)"
-            cov = coverage.setdefault(display, [0, info["status"], set(), set()])
-            cov[0] += 1
-            if info["detail"]:
-                cov[2].add(info["detail"])
-            if src_mac:
-                cov[3].add(src_mac)
+            if info.get("probe"):
+                display = f"{info['proto']} (probe only)"
             if fr.payload_len:
                 proto_events.append((when, src_mac, src_ip, dst_ip, display,
                                      info["status"], info["detail"], info["client"]))
             inner = info.get("inner")
             if inner:
+                inner_src = inner.get("src") or src_ip
+                inner_dst = inner.get("dst") or dst_ip
+                inner_key = ("inner", tuple(sorted([inner_src, inner_dst])),
+                             inner["proto"], inner.get("service_port"))
+                coverage_events.append((inner, src_mac, inner_key))
                 idisplay = inner["proto"] if inner.get("valid", True) \
                     else f"{inner['proto']} (malformed)"
-                icov = coverage.setdefault(idisplay,
-                                           [0, inner["status"], set(), set()])
-                icov[0] += 1
-                if inner["detail"]:
-                    icov[2].add(inner["detail"])
-                if src_mac:
-                    icov[3].add(src_mac)
+                if inner.get("probe"):
+                    idisplay = f"{inner['proto']} (probe only)"
                 proto_events.append(
-                    (when, src_mac, inner.get("src") or src_ip,
-                     inner.get("dst") or dst_ip, idisplay, inner["status"],
+                    (when, src_mac, inner_src, inner_dst, idisplay,
+                     inner["status"],
                      f"inside {info['proto']} tunnel: {inner['detail']}",
                      inner.get("client", True)))
         elif src_ip and fr.udp_sport >= 0 and fr.payload and \
@@ -397,6 +407,51 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         elif src_ip and fr.ip_proto >= 0 and fr.tcp_sport < 0 and fr.udp_sport < 0 \
                 and fr.icmp_type < 0:
             untranslated[f"IP protocol {fr.ip_proto}"] += 1
+
+    # ── Protocol coverage, aggregated once flow evidence is known ──
+    # A bare SYN / empty UDP datagram to a known port is a probe, not a
+    # service: it is counted probe-only unless another packet in the
+    # same flow confirms the service with valid payload, a SYN-ACK
+    # response, or recognised structure. Empty ACK/FIN segments of a
+    # confirmed flow stay with their protocol instead of splitting it.
+    _payload_flows = {flow for info, _mac, flow in coverage_events
+                      if info.get("confirmed_kind") == "payload"}
+    _response_flows = {flow for info, _mac, flow in coverage_events
+                       if info.get("confirmed_kind") == "response"}
+    _confirmed_flows = _payload_flows | _response_flows
+    _status_rank = {"readable": 3, "encrypted": 3, "counted": 2,
+                    "probe to known port, service not confirmed": 1,
+                    "malformed": 0}
+    for info, src_mac, flow_key in coverage_events:
+        if info.get("probe") and flow_key not in _confirmed_flows:
+            display = f"{info['proto']} (probe only)"
+            status = info["status"]
+            detail = info["detail"]
+        elif not info.get("valid", True):
+            display = f"{info['proto']} (malformed)"
+            status = info["status"]
+            detail = info["detail"]
+        else:
+            display = info["proto"]
+            # A probe/empty segment of a payload-confirmed flow inherits
+            # the service state. A SYN-ACK alone confirms a listener but
+            # no readable content, so it stays counted. Probe wording is
+            # not an example of the confirmed protocol.
+            if info.get("probe") and flow_key in _payload_flows:
+                status = info.get("service_status") or info["status"]
+            elif info.get("probe"):
+                status = "counted"
+            else:
+                status = info["status"]
+            detail = "" if info.get("probe") else info["detail"]
+        cov = coverage.setdefault(display, [0, status, set(), set()])
+        cov[0] += 1
+        if _status_rank.get(status, 0) > _status_rank.get(cov[1], 0):
+            cov[1] = status
+        if detail:
+            cov[2].add(detail)
+        if src_mac:
+            cov[3].add(src_mac)
 
     # ── RTP/RTCP: claimed only with flow evidence ──
     # Confirmed RTP: >=3 packets, one SSRC, one payload type, sequence
@@ -1170,12 +1225,18 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
 
     if coverage:
         lines.append("PROTOCOL COVERAGE")
-        lines.append("Every known protocol family present, and how far the "
-                     "story could read it. Encrypted means counted and "
-                     "named, never invented:")
+        lines.append("Known protocol families confirmed by payload, "
+                     "response, or recognised structure, and how far the "
+                     "story could read them. Probe-only lines are questions "
+                     "to a known port with no confirmation: the service "
+                     "was not shown to be there. Encrypted means counted "
+                     "and named, never invented:")
         for proto, (count, status, examples, macs) in sorted(
                 coverage.items(), key=lambda kv: -kv[1][0]):
-            example = sorted(examples)[0] if examples else ""
+            _examples = sorted(examples)
+            example = next((e for e in _examples
+                            if not e.startswith("SYN-ACK")),
+                           _examples[0] if _examples else "")
             if len(example) > 110:
                 example = example[:107].rstrip() + "..."
             lines.append(f"  {proto}: {count} packets, {len(macs)} device(s), "
