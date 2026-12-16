@@ -6,14 +6,20 @@ encrypted traffic counted as encrypted without inventing content.
 Structure is validated before a protocol is claimed: a malformed
 fixture on a known port is named malformed, with the readable evidence
 it carries, never upgraded into a claim the bytes do not support.
-RTP is never claimed from packet shape alone (see story flow checks),
-and tunnel interiors (GRE/VXLAN/Geneve) are re-narrated when legible.
+A bare SYN or empty UDP datagram to a known port is only a probe: the
+port number alone does not prove the service is there, so it is named
+probe-only until payload, a response, or recognised structure confirms
+it. RTP is never claimed from packet shape alone (see story flow
+checks), and tunnel interiors (GRE/VXLAN/Geneve) are re-narrated when
+legible.
 """
 
 import re
 import struct
 
-# status: readable | encrypted | counted
+# status: readable | encrypted | counted | malformed |
+#         probe to known port, service not confirmed
+PROBE_STATUS = "probe to known port, service not confirmed"
 TCP_SERVICES = {
     21: ("FTP", "readable"), 22: ("SSH/SFTP", "encrypted"),
     23: ("Telnet", "readable"), 25: ("SMTP", "readable"),
@@ -907,7 +913,10 @@ def _tunnel_inner(proto, data, frame, depth):
         if inner_frame.arp_op >= 0:
             info = {"proto": "ARP", "status": "counted",
                     "detail": f"ARP claim for {inner_frame.arp_psrc}",
-                    "service_port": 0, "client": True, "valid": True}
+                    "service_port": 0, "client": True, "valid": True,
+                    "probe": False, "confirmed": True,
+                    "confirmed_kind": "payload",
+                    "service_status": "counted"}
         else:
             info = classify(inner_frame, _depth=depth + 1) if depth < 2 else None
         if info is None:
@@ -931,11 +940,14 @@ def _tunnel_inner(proto, data, frame, depth):
 
 def classify(frame, _depth=0):
     """Return dict(proto, status, detail, service_port, client, valid,
-    malformed_reason, inner) or None when the frame is not a known
-    family. A known port with broken structure returns the family
-    named malformed (status "malformed", valid False) with its
-    readable evidence, never a clean claim. RTP/RTCP are not claimed
-    here at all: shape alone is not evidence (story flow checks do).
+    malformed_reason, inner, probe, confirmed, service_status) or None
+    when the frame is not a known family. A known port with broken
+    structure returns the family named malformed (status "malformed",
+    valid False) with its readable evidence, never a clean claim. A
+    bare SYN or empty UDP datagram to a known port returns probe True:
+    a question was asked, but no payload, response, or recognised
+    structure proves the service exists. RTP/RTCP are not claimed here
+    at all: shape alone is not evidence (story flow checks do).
     """
     data = frame.payload or b""
     # Signature overrides first: the bytes outrank the port guess.
@@ -943,14 +955,62 @@ def classify(frame, _depth=0):
         return {"proto": "HTTP/2", "status": "readable",
                 "detail": "HTTP/2 client preface; frames follow",
                 "service_port": frame.tcp_dport, "client": True,
-                "valid": True, "malformed_reason": "", "inner": None}
+                "valid": True, "malformed_reason": "", "inner": None,
+                "probe": False, "confirmed": True,
+                "confirmed_kind": "payload",
+                "service_status": "readable"}
     if b"Upgrade: websocket" in data or b"Sec-WebSocket-Key" in data:
         return {"proto": "WebSocket", "status": "readable",
                 "detail": "HTTP upgrade to WebSocket",
                 "service_port": frame.tcp_dport, "client": True,
-                "valid": True, "malformed_reason": "", "inner": None}
+                "valid": True, "malformed_reason": "", "inner": None,
+                "probe": False, "confirmed": True,
+                "confirmed_kind": "payload",
+                "service_status": "readable"}
 
     def judged(proto, status, port, client):
+        if not data and frame.tcp_sport >= 0:
+            flags = frame.tcp_flags or 0
+            syn, ack, rst = flags & 0x02, flags & 0x10, flags & 0x04
+            if not client and syn and ack and not rst:
+                # A response from the known port confirms something is
+                # listening there; it does not make any content readable.
+                return {"proto": proto, "status": "counted",
+                        "detail": (f"SYN-ACK response from known TCP port "
+                                   f"{port}; service responded, "
+                                   "no payload read"),
+                        "service_port": port, "client": client,
+                        "valid": True, "malformed_reason": "", "inner": None,
+                        "probe": False, "confirmed": True,
+                        "confirmed_kind": "response",
+                        "service_status": status}
+            if client and syn and not ack:
+                detail = (f"TCP SYN probe to known port {port}; no payload "
+                          "or valid response structure, "
+                          "service not confirmed")
+            elif not client and rst:
+                detail = (f"TCP RST from known port {port}; probe answered "
+                          "closed/refused, service not confirmed")
+            else:
+                detail = (f"empty TCP segment {'to' if client else 'from'} "
+                          f"known port {port}; no payload or valid "
+                          "structure, service not confirmed")
+            return {"proto": proto, "status": PROBE_STATUS,
+                    "detail": detail, "service_port": port,
+                    "client": client, "valid": True,
+                    "malformed_reason": "", "inner": None,
+                    "probe": True, "confirmed": False, "confirmed_kind": "",
+                    "service_status": status}
+        if not data and frame.udp_sport >= 0:
+            detail = (f"empty UDP datagram {'to' if client else 'from'} "
+                      f"known port {port}; no payload or valid structure, "
+                      "service not confirmed")
+            return {"proto": proto, "status": PROBE_STATUS,
+                    "detail": detail, "service_port": port,
+                    "client": client, "valid": True,
+                    "malformed_reason": "", "inner": None,
+                    "probe": True, "confirmed": False, "confirmed_kind": "",
+                    "service_status": status}
         ok, reason = _validate(proto, data)
         detail = _detail(proto, data, client)
         inner = None
@@ -966,10 +1026,15 @@ def classify(frame, _depth=0):
                       + (f"; readable evidence: {evidence}" if evidence else ""))
             return {"proto": proto, "status": "malformed", "detail": detail,
                     "service_port": port, "client": client, "valid": False,
-                    "malformed_reason": reason, "inner": inner}
+                    "malformed_reason": reason, "inner": inner,
+                    "probe": False, "confirmed": False, "confirmed_kind": "",
+                    "service_status": status}
         return {"proto": proto, "status": status, "detail": detail,
                 "service_port": port, "client": client, "valid": True,
-                "malformed_reason": "", "inner": inner}
+                "malformed_reason": "", "inner": inner,
+                "probe": False, "confirmed": bool(data),
+                "confirmed_kind": "payload" if data else "",
+                "service_status": status}
 
     if frame.tcp_sport >= 0:
         for port, client in ((frame.tcp_dport, True), (frame.tcp_sport, False)):

@@ -47,7 +47,7 @@ At the end of every run, Looktheshark writes `<output>-full.md` with 100% of the
 
 ### Protocol coverage, nothing in silence
 
-A `PROTOCOL COVERAGE` section lists every protocol present with packet count, devices, state (readable, encrypted, counted) and an example. Translators exist per family:
+A `PROTOCOL COVERAGE` section lists protocol families confirmed by payload, response, or recognised structure, with packet count, devices, state (readable, encrypted, counted) and an example. A bare SYN or empty UDP datagram to a known port is not proof the service exists: it is aggregated as `<protocol> (probe only)` with state `probe to known port, service not confirmed`, never as readable traffic. Translators exist per family:
 
 - Authentication: Kerberos, LDAP/LDAPS, RADIUS, TACACS+.
 - Mail: SMTP, SMTPS, IMAP, IMAPS, POP3.

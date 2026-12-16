@@ -331,3 +331,14 @@ Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
   tokens constantes de descubrimiento (mDNS/5353, Spotify/57621)
   no son clave. Spoof real ya sin FLAG CANDIDATES ni XOR inventado;
   Wally/lab/task2 flags intactas. Tests 139/139.
+- Cobertura probe-only (2026-12-16): una sonda SYN o datagrama UDP
+  vacío a puerto conocido ya no afirma protocolo presente en
+  PROTOCOL COVERAGE. Se agrega como `<proto> (probe only)` con estado
+  `probe to known port, service not confirmed`; solo se afirma con
+  payload válido, respuesta SYN-ACK (counted, sin fingir readable) o
+  estructura reconocida en el mismo flujo. Segmentos vacíos de un
+  flujo confirmado por payload quedan con su protocolo. Spoof real:
+  Kerberos/MySQL 12, DNP3/BGP 8 pasan de readable a probe only; TLS/DNS
+  reales siguen confirmados. Wally flag intacta, megabench flag IPv6
+  intacta (Kerberos readable con payload), lab 100k flag NTP y task2
+  1 real + 3 decoys intactas. Tests 146/146.
