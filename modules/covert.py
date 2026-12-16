@@ -103,6 +103,64 @@ def _readable_text(data):
     return ""
 
 
+_HEX_TOKEN_RE = re.compile(rb"[0-9a-fA-F]{24,512}")
+_DECOY_WORDS = ("nope", "fake", "decoy", "not_the", "not-the", "try_again",
+                "good_try", "go0dtry", "nice_try", "placeholder",
+                "example", "sample", "dummy", "wrong")
+
+
+def _flag_assessment(text):
+    """(is_decoy, reasons) for a flag-shaped candidate."""
+    m = re.search(r"\{([^}]*)\}?", text)
+    body = (m.group(1) if m else text).lower()
+    reasons = []
+    if body and len(set(body.replace("_", "").replace("-", ""))) <= 2:
+        reasons.append("the body is one repeated character, like a "
+                       "placeholder")
+    hits = [w for w in _DECOY_WORDS if w in body]
+    if hits:
+        reasons.append("the wording itself says so "
+                       f"({', '.join(hits)})")
+    if not text.rstrip().endswith("}"):
+        reasons.append("it is incomplete (no closing brace in the "
+                       "capture)")
+    return bool(reasons), reasons
+
+
+def _flag_context(text, hidden_channel=False):
+    """Context note for a flag-shaped candidate. Every candidate is
+    shown; this only weighs how much it looks like a decoy/placeholder
+    versus a real hidden payload, with the reasons stated."""
+    is_decoy, reasons = _flag_assessment(text)
+    if is_decoy:
+        return (" Decoy/placeholder context: " + "; ".join(reasons) +
+                ". Shown anyway; a decoy is still evidence of the "
+                "channel that carried it.")
+    if hidden_channel:
+        return (" No decoy wording and it arrived through a hidden "
+                "channel, which makes it the stronger candidate.")
+    return ""
+
+
+def _hex_decoded_text(token):
+    """Decode a hex token when the result is flag-shaped or readable.
+    Returns (text, is_flag) or ('', False)."""
+    token = token.strip()
+    if len(token) < 24 or len(token) % 2:
+        return "", False
+    try:
+        decoded = bytes.fromhex(token.decode("ascii"))
+    except (ValueError, UnicodeDecodeError):
+        return "", False
+    if _FLAG_RE.search(decoded) or \
+            re.search(rb"[A-Za-z][A-Za-z0-9_]{1,30}\{", decoded):
+        return decoded.decode("utf-8", "replace").strip(), True
+    text = _readable_text(decoded)
+    if text and len(text) >= 12:
+        return text, False
+    return "", False
+
+
 def _bits_to_bytes(bits):
     out = bytearray()
     for i in range(0, len(bits) - 7, 8):
@@ -364,7 +422,10 @@ def _header_channels(frames, findings, key_candidates, extra_ciphertexts):
     flows = defaultdict(list)
     for fr in frames:
         src = fr.ip_src or fr.ip6_src
-        if src and (fr.tcp_sport >= 0 or fr.udp_sport >= 0):
+        if src:
+            # Port-less flows (ICMP echo above all) carry timing and
+            # header-field channels too; grouping is by endpoints and
+            # protocol shape either way.
             key = (src, fr.ip_dst or fr.ip6_dst, _proto_key(fr))
             if len(flows[key]) < 4096:
                 flows[key].append(fr)
@@ -405,30 +466,195 @@ def _header_channels(frames, findings, key_candidates, extra_ciphertexts):
                     break
         times = sorted(fr.time for fr in group)
         deltas = [b - a for a, b in zip(times, times[1:]) if b > a]
-        if len(deltas) >= 64:
+        if len(deltas) >= 48:
             low, high = min(deltas), max(deltas)
-            if low > 0 and high >= low * 2:
+            # A timing channel is bimodal: gaps cluster at a short
+            # and a long value, they do not smear across the range.
+            rounded = Counter(round(d * 1000) for d in deltas)
+            bimodal = sum(c for _v, c in rounded.most_common(2)) >= \
+                len(deltas) * 0.8
+            if low > 0 and high >= low * 2 and bimodal:
                 threshold = (low + high) / 2
                 bits = [1 if d > threshold else 0 for d in deltas]
-                for label, decoded in (
-                        ("short/long gaps", _bits_to_bytes(bits)),
+                for label, bit_list in (
+                        ("short/long gaps", bits),
                         ("short/long gaps inverted",
-                         _bits_to_bytes([1 - b for b in bits]))):
+                         [1 - b for b in bits])):
+                    decoded = _bits_to_bytes(bit_list)
                     text = _readable_text(decoded)
-                    if text and _FLAG_RE.search(decoded):
+                    flag_like = bool(_FLAG_RE.search(decoded) or
+                                     re.search(
+                                         rb"[A-Za-z][A-Za-z0-9_]{1,30}\{"
+                                         rb"[A-Za-z0-9_.\-!]*$", decoded))
+                    if not text and flag_like and \
+                            _printable_ratio(decoded) >= 0.9:
+                        text = decoded.decode("utf-8", "replace").strip()
+                    if text and (flag_like or len(text) >= 16):
+                        leftover = len(bit_list) % 8
+                        tail = ""
+                        if leftover >= 4:
+                            tail_bits = "".join(
+                                str(b) for b in bit_list[-leftover:])
+                            tail = (f" The last {leftover} bits "
+                                    f"({tail_bits}) are an incomplete "
+                                    "final byte, so the text may be "
+                                    "truncated by one character.")
                         findings.append({
                             "kind": "timing_channel",
                             "title": (f"Timing channel in {proto}: "
                                       "inter-arrival gaps spell text"),
                             "detail": (f"{len(deltas)} inter-arrival "
                                        f"gaps {src} -> {dst} via "
-                                       f"{proto}, read as {label}, "
-                                       f"decode to: \"{text[:300]}\"."),
+                                       f"{proto}, clustered at "
+                                       f"{low * 1000:.0f} ms and "
+                                       f"{high * 1000:.0f} ms and read "
+                                       f"as {label}, decode to: "
+                                       f"\"{text[:300]}\"." + tail
+                                       + _flag_context(text)),
                             "evidence": f"{src} -> {dst} via {proto} timing",
                             "confidence": "high", "proto": proto,
                             "src": src, "dst": dst,
                             "when": group[0].time, "decrypted": text})
                         break
+
+
+def _hex_and_fragment_channels(frames, findings, extra_ciphertexts):
+    """Hex-encoded tokens anywhere (payload, DNS name, joined rare-
+    option contents) decoded and shown, plus IP fragment reassembly:
+    fragments are put back in offset order and the result, forward
+    and reversed, is read for flag-shaped or readable text."""
+    seen = set()
+
+    def add_hex(token, where, fr):
+        text, is_flag = _hex_decoded_text(token)
+        if not text or text in seen:
+            return
+        seen.add(text)
+        proto = _proto_key(fr)
+        src, dst = fr.ip_src or fr.ip6_src, fr.ip_dst or fr.ip6_dst
+        findings.append({
+            "kind": "hex_decoded",
+            "title": f"Hex-encoded text decoded in {proto}: {text[:80]}",
+            "detail": (f"A {len(token)}-character hexadecimal token "
+                       f"in {where} decodes to: \"{text[:300]}\". "
+                       "Hex is how a readable string hides inside "
+                       "otherwise random-looking labels and options; "
+                       "hashes and IDs are the legitimate alternative "
+                       "when the decode is not readable."
+                       + _flag_context(text)),
+            "evidence": f"{src} -> {dst} via {proto}; hex token in {where}",
+            "confidence": "high" if is_flag else "medium",
+            "proto": proto, "src": src, "dst": dst, "when": fr.time,
+            "decrypted": text})
+
+    for fr in frames:
+        qname = getattr(fr, "dns_qname", "") or ""
+        if qname:
+            for token in _HEX_TOKEN_RE.findall(qname.encode()):
+                add_hex(token, "a DNS query name", fr)
+        payload = fr.payload or b""
+        if len(payload) >= 24:
+            for token in _HEX_TOKEN_RE.findall(payload):
+                add_hex(token, "a payload", fr)
+    # Rare-option contents joined across packets first: a hex string
+    # split mid-nibble between two options only decodes joined.
+    option_groups = {}
+    for fr in frames:
+        for kind, value, raw in getattr(fr, "option_values", ()) or ():
+            option_groups.setdefault((kind, value), []).append((raw, fr))
+    for (kind, value), entries in sorted(option_groups.items()):
+        joined = b"".join(raw for raw, _fr in entries if raw)
+        for token in _HEX_TOKEN_RE.findall(joined):
+            add_hex(token, f"joined rare {kind} option {value} contents",
+                    entries[0][1])
+
+    # IP fragments: group, order by offset, reassemble, read.
+    frag_groups = {}
+    for fr in frames:
+        if getattr(fr, "ip_payload", b"") and \
+                (fr.ip_frag_more or fr.ip_frag_offset):
+            key = (fr.ip_src or fr.ip6_src, fr.ip_dst or fr.ip6_dst,
+                   fr.ip_id, fr.ip_proto)
+            frag_groups.setdefault(key, []).append(fr)
+    for (src, dst, ip_id, proto_num), group in frag_groups.items():
+        if len(group) < 2:
+            continue
+        group = sorted(group, key=lambda f: f.ip_frag_offset)
+        buf = bytearray()
+        gaps = False
+        for fr in group:
+            if len(buf) < fr.ip_frag_offset:
+                gaps = True
+                buf += b"\x00" * (fr.ip_frag_offset - len(buf))
+            end = fr.ip_frag_offset + len(fr.ip_payload)
+            if len(buf) < end:
+                buf += b"\x00" * (end - len(buf))
+            buf[fr.ip_frag_offset:end] = fr.ip_payload
+        complete = not gaps and not group[-1].ip_frag_more and \
+            group[0].ip_frag_offset == 0
+        proto = f"IP protocol {proto_num}" if proto_num >= 0 else "IPv6"
+        fr = group[0]
+        shown = ""
+        direction = ""
+        # A complete flag in either direction beats a partial
+        # flag-shaped run (hex text ending in "{GALF" is the reversed
+        # flag seen from the wrong side, not a flag itself).
+        for pattern in (_FLAG_RE,
+                        re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z]"
+                                   rb"[A-Za-z0-9_]{1,30}\{"
+                                   rb"[A-Za-z0-9_.\-!]*")):
+            for label, data in (("forward", bytes(buf)),
+                                ("reversed", bytes(buf)[::-1])):
+                m = pattern.search(data)
+                if m:
+                    shown = m.group(0).decode("utf-8", "replace")
+                    direction = label
+                    break
+            if shown:
+                break
+        if not shown:
+            for label, data in (("forward", bytes(buf)),
+                                ("reversed", bytes(buf)[::-1])):
+                text = _readable_text(data)
+                if text and len(text) >= 16:
+                    shown, direction = text, label
+                    break
+        if shown:
+            findings.append({
+                "kind": "ip_fragment_reassembled",
+                "title": (f"IP fragments reassemble ({direction}) into: "
+                          f"{shown[:80]}"),
+                "detail": (f"{len(group)} IP fragments {src} -> {dst} "
+                           f"(id {ip_id}, offsets "
+                           f"{[f.ip_frag_offset for f in group]}) "
+                           f"reassemble in offset order; read "
+                           f"{direction} they contain: \"{shown[:300]}\". "
+                           "Fragmentation plus reversal is a classic "
+                           "way to keep a string out of plain sight; "
+                           "ordinary MTU fragmentation is the "
+                           "legitimate alternative."
+                           + _flag_context(shown, hidden_channel=True)),
+                "evidence": (f"{src} -> {dst} via {proto} fragments "
+                             f"id {ip_id} x{len(group)}"),
+                "confidence": "high", "proto": proto, "src": src,
+                "dst": dst, "when": fr.time, "decrypted": shown})
+        else:
+            findings.append({
+                "kind": "ip_fragment_reassembled",
+                "title": (f"IP fragments reassembled, no readable text: "
+                          f"{src} -> {dst}"),
+                "detail": (f"{len(group)} IP fragments {src} -> {dst} "
+                           f"(id {ip_id}) reassemble to {len(buf)} "
+                           f"bytes ({'complete' if complete else 'incomplete: gaps or the last fragment is missing'}) "
+                           "with no readable or flag-shaped text "
+                           "forward or reversed. Counted as a "
+                           "fragment channel; content is not invented."),
+                "evidence": (f"{src} -> {dst} via {proto} fragments "
+                             f"id {ip_id} x{len(group)}"),
+                "confidence": "low", "proto": proto, "src": src,
+                "dst": dst, "when": fr.time, "decrypted": ""})
+            if complete and len(buf) >= 16:
+                extra_ciphertexts.append((proto, bytes(buf), fr))
 
 
 def hunt(frames, max_groups=400, sample_per_group=200):
@@ -487,6 +713,7 @@ def hunt(frames, max_groups=400, sample_per_group=200):
 
     extra_ciphertexts = []
     _header_channels(frames, findings, key_candidates, extra_ciphertexts)
+    _hex_and_fragment_channels(frames, findings, extra_ciphertexts)
 
     for (proto, family), count in rare_options.most_common(20):
         when, src, dst, examples = rare_option_evidence[(proto, family)]
@@ -761,7 +988,11 @@ def hunt(frames, max_groups=400, sample_per_group=200):
                     best = (score, proto, plain, fr)
                 if score >= 1.4:
                     break
-        if best and best[0] >= 1.0 and _printable_ratio(best[2]) >= 0.85:
+        # Short printable gibberish is what XOR with a wrong key
+        # produces by chance; a real decrypt is flag-shaped or long
+        # enough to be word-like, not eight lucky characters.
+        if best and best[0] >= 1.0 and _printable_ratio(best[2]) >= 0.85 \
+                and (_FLAG_RE.search(best[2]) or len(best[2].strip()) >= 16):
             score, proto, plain, fr = best
             text = plain.decode("utf-8", "replace").strip()
             # Drop non-printable tail bytes (padding after the text).
@@ -807,7 +1038,21 @@ def hunt(frames, max_groups=400, sample_per_group=200):
     for f in findings:
         f.pop("_reassembled", None)
         f.pop("_fragment_bodies", None)
-    order = {"xor_decrypted": 0, "dns_reassembled": 1,
+        # Flag-candidate summary data: every flag-shaped text the
+        # hunt decoded, assessed decoy vs real candidate with
+        # reasons. Nothing is hidden either way.
+        text = f.get("decrypted") or ""
+        m = _FLAG_RE.search(text.encode()) or re.search(
+            rb"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]*$",
+            text.encode())
+        if m:
+            flag_text = m.group(0).decode("utf-8", "replace")
+            is_decoy, reasons = _flag_assessment(flag_text)
+            f["flag_text"] = flag_text
+            f["flag_assessment"] = "decoy" if is_decoy else "real"
+            f["flag_reasons"] = reasons
+    order = {"xor_decrypted": 0, "hex_decoded": 0,
+             "ip_fragment_reassembled": 0, "dns_reassembled": 1,
              "header_field_channel": 1, "timing_channel": 1,
              "icmp_constant_id": 2, "constant_identifier": 2,
              "covert_dns_distributed": 3, "orderable_fragments": 3,

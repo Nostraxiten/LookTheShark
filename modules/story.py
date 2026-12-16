@@ -931,6 +931,8 @@ def analyze_packets_detailed(packets):
     danger_words = ("spoofing", "exfiltrates", "cleartext credentials",
                     "reconnaissance", "contradictory DNS")
     suspect_words = ("possible", "beaconing", "bulk", "rogue", "failed login",
+                     "covert-channel", "hex-encoded text decoded",
+                     "fragments reassemble", "timing channel",
                      "cleartext Telnet", "cleartext password", "cleartext query",
                      "cleartext command", "community public", "SMB1")
 
@@ -1064,6 +1066,61 @@ def analyze_packets_detailed(packets):
                          "there is more in the full-data Markdown")
         lines.append("")
 
+    # ── Flag candidates summary: every flag-shaped text decoded,
+    # real vs decoy with evidence and confidence, none hidden ──
+    flag_candidates = []
+    _seen_flags = set()
+    for item in covert:
+        flag_text = item.get("flag_text")
+        if flag_text and flag_text not in _seen_flags:
+            _seen_flags.add(flag_text)
+            flag_candidates.append(item)
+    # Flags the anomalous-text hunt read verbatim count too.
+    try:
+        from modules.covert import _flag_assessment as _assess_flag
+    except Exception:
+        _assess_flag = lambda _t: (False, [])
+    for when, proto_key, _mac, src, dst, snippet, why, _rare in anomalies:
+        m = re.search(r"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]{3,120}\}",
+                      snippet)
+        if m and m.group(0) not in _seen_flags:
+            _seen_flags.add(m.group(0))
+            is_decoy, reasons = _assess_flag(m.group(0))
+            flag_candidates.append({
+                "flag_text": m.group(0),
+                "flag_assessment": "decoy" if is_decoy else "real",
+                "flag_reasons": reasons, "confidence": "high",
+                "proto": proto_key, "when": when,
+                "evidence": f"{src} -> {dst} via {proto_key} ({why})"})
+    if flag_candidates:
+        real = [i for i in flag_candidates
+                if i.get("flag_assessment") == "real"]
+        decoys = [i for i in flag_candidates
+                  if i.get("flag_assessment") != "real"]
+        lines.append("FLAG CANDIDATES")
+        lines.append(f"  possible lab flags: {len(flag_candidates)}")
+        lines.append(f"  real flags: {len(real)}")
+        lines.append(f"  decoys: {len(decoys)}")
+        for item in real:
+            lines.append(f"  real flag: {item['flag_text']}")
+        if decoys:
+            lines.append("  decoy content: " + "; ".join(
+                i["flag_text"] for i in decoys))
+        for item in flag_candidates:
+            verdict = ("real flag candidate"
+                       if item.get("flag_assessment") == "real"
+                       else "decoy")
+            reasons = item.get("flag_reasons") or []
+            lines.append(
+                f"  - {item['flag_text']} ({verdict}, confidence "
+                f"{item['confidence']}) via {item['proto']}: "
+                f"{item['evidence']}"
+                + (f"; decoy reasons: {'; '.join(reasons)}"
+                   if reasons else
+                   "; no decoy wording, complete flag through a "
+                   "hidden channel"))
+        lines.append("")
+
     if covert:
         lines.append("COVERT CHANNEL HUNT")
         lines.append("Generic covert shapes: constant identifiers among "
@@ -1148,6 +1205,26 @@ def analyze_packets_detailed(packets):
         for when, proto_key, mac, src, dst, snippet, why, rare in anomalies:
             full.append(f"  [{_ts(when)}] {proto_key} {src} -> {dst} "
                         f"({why}{', rare/isolated' if rare else ''}): {snippet}")
+        full.append("")
+    if flag_candidates:
+        real = [i for i in flag_candidates
+                if i.get("flag_assessment") == "real"]
+        decoys = [i for i in flag_candidates
+                  if i.get("flag_assessment") != "real"]
+        full.append("FLAG CANDIDATES (all)")
+        full.append(f"  possible lab flags: {len(flag_candidates)}")
+        full.append(f"  real flags: {len(real)}")
+        full.append(f"  decoys: {len(decoys)}")
+        for item in real:
+            full.append(f"  real flag: {item['flag_text']}")
+        if decoys:
+            full.append("  decoy content: " + "; ".join(
+                i["flag_text"] for i in decoys))
+        for item in flag_candidates:
+            full.append(f"  - {item['flag_text']} "
+                        f"({item.get('flag_assessment')}, confidence "
+                        f"{item['confidence']}) via {item['proto']}: "
+                        f"{item['evidence']}")
         full.append("")
     if covert:
         full.append("COVERT CHANNEL HUNT (all)")

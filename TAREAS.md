@@ -293,3 +293,21 @@ Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
   con esa clave desencripta y enseña la flag. Tests 115/115.
   Regresión: Wally intacto 3,2 s, lab 100k flag NTP 42 s, megabench
   500k flag IPv6 en historia de 450 líneas.
+- Multitecnica de Claude task2_100k_multitecnica.pcap (100k, 4 flags,
+  3 falsas): a ciegas no distinguía, enseñaba un hex sin decodificar,
+  dos XOR basura de 8 caracteres con confianza media y DNS distribuido.
+  Arreglos genéricos: tokens hex decodificados donde aparezcan (payload,
+  nombre DNS, contenidos de opciones raras unidos entre paquetes aunque
+  el corte caiga a mitad de nibble), reensamblado de fragmentos IP por
+  offset leyendo al derecho y al revés (frames retienen offset/MF y
+  payload crudo; los fragmentos no iniciales ya no se descartan),
+  timing bimodal también en flujos sin puertos (ICMP) aceptando flag
+  parcial con bits finales incompletos, XOR solo se afirma con flag o
+  texto largo (fuera el gibberish corto), y resumen FLAG CANDIDATES en
+  inglés: possible lab flags / real flags / decoys / real flag / decoy
+  content, con evidencia, confianza y motivos decoy por candidata sin
+  ocultar ninguna. Resultado: possible 4, real 1 (fragmentos IP
+  invertidos), decoys 3 (hex DNS con ceros, hex IPv6 autodescriptiva,
+  timing NOPE parcial), 380 líneas, ~12 s pared sin tshark en la VM.
+  Tests 119 passed + 1 skipped; regresión Wally intacto, lab 100k flag
+  NTP y megabench 500k flag IPv6 siguen enseñadas.

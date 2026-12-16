@@ -41,6 +41,7 @@ class Frame:
         "arp_op", "arp_hwsrc", "arp_psrc", "arp_hwdst", "arp_pdst",
         "icmp_type", "icmp_id", "icmp_seq", "option_values", "dhcp_opts", "dhcp_xid",
         "dns_id", "dns_qr", "dns_qname", "dns_answers", "options",
+        "ip_frag_offset", "ip_frag_more", "ip_payload",
     )
 
     def __init__(self):
@@ -74,6 +75,9 @@ class Frame:
         self.dns_qname = ""
         self.dns_answers = ()
         self.options = ()  # (kind, value) rare-option evidence for covert hunt
+        self.ip_frag_offset = 0   # byte offset when IP-fragmented
+        self.ip_frag_more = False  # MF flag / more fragments follow
+        self.ip_payload = b""     # raw IP payload, fragmented packets only
 
 
 def _mac(raw):
@@ -278,10 +282,16 @@ def _parse_ip(frame, data):
                 p += data[p + 1]
             frame.options = tuple(opts)
         frag = struct.unpack_from(">H", data, 6)[0]
-        if frag & 0x1FFF:  # non-first fragment: no L4 header to trust
-            return
         total = struct.unpack_from(">H", data, 2)[0]
         end = total if ihl <= total <= len(data) else len(data)
+        if frag & 0x3FFF:  # fragmented: keep raw bytes for reassembly
+            frame.ip_frag_offset = (frag & 0x1FFF) * 8
+            frame.ip_frag_more = bool(frag & 0x2000)
+            frame.ip_payload = bytes(data[ihl:end])
+        if frag & 0x1FFF:  # non-first fragment: no L4 header to trust
+            frame.payload = bytes(data[ihl:end][:8192])
+            frame.payload_len = max(0, end - ihl)
+            return
         _parse_l4(frame, frame.ip_proto, data[ihl:end])
     elif version == 6 and len(data) >= 40:
         frame.ip6_next = data[6]
@@ -315,7 +325,14 @@ def _parse_ip(frame, data):
             if offset + 8 <= len(data):
                 frag = struct.unpack_from(">H", data, offset + 2)[0]
                 proto = data[offset]
+                frame.ip_frag_offset = (frag >> 3) * 8
+                frame.ip_frag_more = bool(frag & 0x1)
+                frame.ip_id = struct.unpack_from(">I", data,
+                                                  offset + 4)[0] & 0xFFFF
+                frame.ip_payload = bytes(data[offset + 8:])
                 if frag >> 3:
+                    frame.payload = bytes(data[offset + 8:][:8192])
+                    frame.payload_len = max(0, len(data) - offset - 8)
                     return
                 offset += 8
             else:
@@ -524,6 +541,13 @@ def frame_from_scapy(pkt):
         frame.ip_proto, frame.ip_ttl = ip.proto, ip.ttl
         frame.ip_id = ip.id if ip.id is not None else -1
         frame.ip_chksum = ip.chksum or 0
+        if ip.frag or "MF" in str(ip.flags):
+            frame.ip_frag_offset = int(ip.frag or 0) * 8
+            frame.ip_frag_more = "MF" in str(ip.flags)
+            try:
+                frame.ip_payload = bytes(ip.payload)
+            except Exception:
+                frame.ip_payload = b""
         try:
             probe = ip.copy()
             probe.payload = b""

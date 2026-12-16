@@ -224,3 +224,128 @@ def test_timing_channel_spells_flag():
     findings = hunt(packets)
     done = [f for f in findings if f["kind"] == "timing_channel"]
     assert done and "FLAG{timing_channel_ok}" in done[0]["decrypted"]
+
+
+def test_hex_tokens_decoded_dns_and_joined_options():
+    dns_flag = b"FLAG{0000000000000"
+    packets = [frame(udp=53, payload=b"\x00" * 12, when=1000.0,
+                     dns_qname=f"{dns_flag.hex()}.lab.test")]
+    opt_flag = b"FLAG{go0dtry_not_hex_at_all_99}"
+    hexed = opt_flag.hex().encode()
+    for i, part in enumerate((hexed[:31], hexed[31:])):
+        fr = frame(proto=60, when=1001.0 + i, src="fd00::1", dst="fd00::2")
+        fr.ip_src = fr.ip_dst = ""
+        fr.ip6_src, fr.ip6_dst, fr.ip6_next = "fd00::1", "fd00::2", 60
+        fr.option_values = (("ipv6opt", 30, part),)
+        packets.append(fr)
+    findings = hunt(packets)
+    decoded = [f for f in findings if f["kind"] == "hex_decoded"]
+    texts = {f["decrypted"] for f in decoded}
+    assert "FLAG{0000000000000" in texts
+    assert "FLAG{go0dtry_not_hex_at_all_99}" in texts
+    # Decoys are shown with context, never hidden.
+    assert all("Decoy/placeholder context" in f["detail"]
+               for f in decoded)
+
+
+def test_ip_fragments_reassemble_reversed_flag():
+    body = b"\x08\x00\x00\x00\xbe\xef\x00\x07" + \
+        b"FLAG{0123456789abcdef0123456789abcdef}"[::-1] + b"\x00\x00"
+    packets = []
+    for i in range(0, len(body), 16):
+        fr = frame(proto=1, when=1000.0 + i)
+        fr.ip_id = 4242
+        fr.ip_frag_offset = i
+        fr.ip_frag_more = i + 16 < len(body)
+        fr.ip_payload = body[i:i + 16]
+        fr.payload = body[i:i + 16]
+        packets.append(fr)
+    findings = hunt(packets)
+    done = [f for f in findings
+            if f["kind"] == "ip_fragment_reassembled"]
+    assert done and "FLAG{0123456789abcdef0123456789abcdef}" in \
+        done[0]["decrypted"]
+    assert "reversed" in done[0]["title"]
+    assert "stronger candidate" in done[0]["detail"]
+
+
+def test_timing_channel_icmp_flow_partial_flag():
+    message = b"FLAG{NOPE"
+    bits = [(byte >> shift) & 1 for byte in message
+            for shift in range(7, -1, -1)] + [0, 1, 1, 1, 1, 1, 0]
+    packets = []
+    when = 1000.0
+    for i, bit in enumerate(bits):
+        fr = frame(proto=1, when=when, payload=b"\x10" * 32)
+        fr.icmp_type, fr.icmp_id, fr.icmp_seq = 8, 1000 + i, i
+        packets.append(fr)
+        when += 0.08 if bit else 0.02
+    fr = frame(proto=1, when=when, payload=b"\x10" * 32)
+    fr.icmp_type, fr.icmp_seq = 8, len(bits)
+    packets.append(fr)
+    findings = hunt(packets)
+    done = [f for f in findings if f["kind"] == "timing_channel"]
+    assert done and done[0]["decrypted"] == "FLAG{NOPE"
+    assert "incomplete final byte" in done[0]["detail"]
+    assert "Decoy/placeholder context" in done[0]["detail"]
+
+
+def test_short_xor_gibberish_not_claimed():
+    # A key in the capture XORing random short payloads into lucky
+    # printable gibberish is not a decryption claim.
+    packets = [frame(udp=9997, payload=b"note xor-key: zebra-42 ok",
+                     when=999.0)]
+    for i in range(8):
+        packets.append(frame(proto=1, when=1000.0 + i,
+                             payload=urandom(8)))
+    findings = hunt(packets)
+    assert not [f for f in findings if f["kind"] == "xor_decrypted"]
+
+
+def test_flag_candidates_summary_real_vs_decoys():
+    packets = []
+    # Decoy 1: hex in a DNS name, placeholder body.
+    packets.append(frame(
+        udp=53, payload=b"\x00" * 12, when=1000.0,
+        dns_qname=f"{b'FLAG{0000000000000'.hex()}.lab.test"))
+    # Decoy 2: hex joined across rare IPv6 options, self-describing.
+    hexed = b"FLAG{go0dtry_not_hex_at_all_99}".hex().encode()
+    for i, part in enumerate((hexed[:31], hexed[31:])):
+        fr = frame(proto=60, when=1001.0 + i)
+        fr.ip_src = fr.ip_dst = ""
+        fr.ip6_src, fr.ip6_dst, fr.ip6_next = "fd00::1", "fd00::2", 60
+        fr.option_values = (("ipv6opt", 30, part),)
+        packets.append(fr)
+    # Decoy 3: timing channel spelling FLAG{NOPE (partial).
+    bits = [(byte >> shift) & 1 for byte in b"FLAG{NOPE"
+            for shift in range(7, -1, -1)] + [0, 1, 1, 1, 1, 1, 0]
+    when = 1010.0
+    for i, bit in enumerate(bits):
+        fr = frame(proto=1, when=when, payload=b"\x10" * 32)
+        fr.icmp_type, fr.icmp_id, fr.icmp_seq = 8, 2000 + i, i
+        packets.append(fr)
+        when += 0.08 if bit else 0.02
+    fr = frame(proto=1, when=when, payload=b"\x10" * 32)
+    fr.icmp_type, fr.icmp_seq = 8, len(bits)
+    packets.append(fr)
+    # Real: IP fragments reassembling reversed into a hash-like flag.
+    body = b"\x08\x00\x00\x00\xbe\xef\x00\x07" + \
+        b"FLAG{0123456789abcdef0123456789abcdef}"[::-1] + b"\x00\x00"
+    for i in range(0, len(body), 16):
+        fr = frame(proto=1, when=1020.0 + i, src="10.0.0.7")
+        fr.ip_id = 4242
+        fr.ip_frag_offset = i
+        fr.ip_frag_more = i + 16 < len(body)
+        fr.ip_payload = body[i:i + 16]
+        fr.payload = body[i:i + 16]
+        packets.append(fr)
+    text, _findings, _devices, _mails = analyze_packets(packets)
+    assert "FLAG CANDIDATES" in text
+    assert "possible lab flags: 4" in text
+    assert "real flags: 1" in text
+    assert "decoys: 3" in text
+    assert "real flag: FLAG{0123456789abcdef0123456789abcdef}" in text
+    assert "decoy content:" in text
+    assert "FLAG{0000000000000" in text
+    assert "FLAG{go0dtry_not_hex_at_all_99}" in text
+    assert "FLAG{NOPE" in text
