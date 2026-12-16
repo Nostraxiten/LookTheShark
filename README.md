@@ -43,7 +43,7 @@ The same finding repeated is a pattern, not fifty findings. Up to 10 repeats kee
 
 ### The full-data Markdown
 
-At the end of every run, Looktheshark writes `<output>-full.md` with 100% of the data, repeats included: uncut story, pre-aggregation findings, every extractable file, and every packet on its own line with its classification or named as not translated. The normal output is the readable cut; the giant is there when you need everything. `--no-full-report` turns it off.
+Reports are numbered and never overwritten: each run writes `reports/<pcap-name>/<pcap-name>-001.md`, then `-002`, and so on, so every scan keeps its proof. Next to it, `<pcap-name>-001-full.md` carries 100% of the data, repeats included: uncut story, pre-aggregation findings, every extractable file, and every packet on its own line with its classification or named as not translated. The normal output is the readable cut; the giant is there when you need everything. `--no-full-report` turns the giant off, and `--output <path>` keeps your folder and name, still numbered.
 
 ### Protocol coverage, nothing in silence
 
@@ -142,7 +142,7 @@ pip install -r requirements-full.txt
 
 ## Usage
 
-Interactive menu, with a pcap picker (10 most recent captures, filter by name fragment, or paste a path). Before the scan it asks how to present the analysis, in three modes: super tech (`new`, everything, full technical detail), `legacy` (ordered separated sections, less noise), or `simplified` (for users/teachers; this version gives few, simplified data in small tables: spoofing yes/no in plain words, network attacks who-to-whom, devices with name or unknown plus IP and MAC, users/passwords in plain sight, files sent in plain sight grouped by sender, and every IP with the sites it goes to). On narrow terminals such as Termux, lines wrap short instead of being cut:
+Interactive menu, with a pcap picker (10 most recent captures, filter by name fragment, or paste a path). Before the scan it asks how to present the analysis, in three modes: super tech (`new`, everything, full technical detail), `legacy` (ordered separated sections, less noise), or `simplified` (for users/teachers; this version gives few, simplified data in small tables: spoofing yes/no in plain words, network attacks who-to-whom, devices with name or unknown plus IP and MAC, users/passwords in plain sight, files sent in plain sight grouped by sender, and every IP with all the domains it goes to, no "+N more" cut). Simplified is only the screen: the full scan still runs as in super tech, and the complete reports are saved to their numbered files, never printed. On narrow terminals such as Termux, lines wrap short instead of being cut:
 
 ```bash
 python lookingtheshark.py
@@ -174,7 +174,7 @@ python lookingtheshark.py --file capture.pcap --extract-files 1,3
 | `--deep` | Behavioural heuristics (beaconing, DGA, exfiltration) |
 | `--mitre` | MITRE ATT&CK mapping, aggregated per technique |
 | `--format <format>` | Report formats: `md`, `json`, `html`, comma-combinable |
-| `--output <path>` | Base path for the generated report, without extension |
+| `--output <path>` | Base path for the generated report, without extension; numbered, never overwritten. Default: `reports/<pcap-name>/<pcap-name>-001` |
 | `--diff <a> <b>` | Compare two captures |
 | `--anonymize` | Replace IPs with host-A, host-B in the report |
 | `--treat-as-real` | Audit a synthetic-looking capture without asking; the warning stays |

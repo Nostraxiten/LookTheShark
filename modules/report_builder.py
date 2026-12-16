@@ -6,6 +6,7 @@ Supports IP anonymisation (substitution with host-A, host-B labels).
 """
 
 import os
+import re
 import json
 import dataclasses
 from collections import defaultdict
@@ -146,6 +147,53 @@ def export_json(findings: List[Finding], capture_info: dict, out_path: str):
         json.dump(data, f, indent=4, ensure_ascii=False)
 
 
+def _safe_stem(name):
+    stem = os.path.splitext(os.path.basename(str(name or "")))[0]
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-._")
+    return stem or "capture"
+
+
+def numbered_report_base(config, capture_info):
+    """Next free numbered report base, never overwriting an old run.
+
+    Default layout: reports/<pcap-name>/<pcap-name>-001, -002, ...
+    An explicit --output path keeps its folder and name, still
+    numbered (<name>-001) so a rerun never eats the previous proof.
+    The trimmed report, the full-data Markdown and any json/html of
+    one run share the same number.
+    """
+    if config.get("report_base_resolved"):
+        return config["report_base_resolved"]
+    output_base = str(config.get("output_base") or "")
+    explicit = bool(config.get("output_explicit")) or \
+        os.path.dirname(output_base) not in ("", ".")
+    if explicit and output_base:
+        folder = os.path.dirname(output_base) or "."
+        stem = _safe_stem(output_base)
+    else:
+        stem = _safe_stem(capture_info.get("name")
+                          or capture_info.get("path") or "capture")
+        folder = os.path.join(config.get("reports_dir", "reports"), stem)
+    os.makedirs(folder, exist_ok=True)
+    pattern = re.compile(r"^" + re.escape(stem) +
+                         r"-(\d+)(?:-full)?\.(?:md|json|html)$")
+    highest = 0
+    for entry in os.listdir(folder):
+        match = pattern.match(entry)
+        if match:
+            highest = max(highest, int(match.group(1)))
+    number = highest + 1
+    while True:
+        base = os.path.join(folder, f"{stem}-{number:03d}")
+        if not any(os.path.exists(base + suffix)
+                   for suffix in (".md", "-full.md", ".json", ".html")):
+            break
+        number += 1
+    config["report_base_resolved"] = base
+    config["report_number"] = number
+    return base
+
+
 def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> None:
     """Generates all reports requested by the user."""
 
@@ -161,7 +209,7 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
     )
 
     fmt = config.get("format", "md").lower()
-    base_name = config.get("output_base", "report_capture")
+    base_name = numbered_report_base(config, capture_info)
 
     if "md" in fmt:
         path = f"{base_name}.md"
@@ -187,7 +235,7 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
         shared = config.get("shared_capture")
         if shared is not None:
             packets = shared.packets
-        path = full_report_path(config)
+        path = full_report_path(config, capture_info)
         try:
             _path, packet_lines = build_full_markdown(
                 path, raw, config, capture_info,

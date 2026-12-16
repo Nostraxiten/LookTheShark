@@ -11,9 +11,12 @@ Three presentations, chosen before the scan:
   section can be found and read on its own.
 - "simplified": for a user/teacher. This version gives few,
   simplified data: spoofing yes/no, names with IP and MAC, passwords
-  in plain sight, and where each device goes. Nothing else.
+  in plain sight, and every domain each device goes to. Nothing
+  else on screen.
 
-The full-data Markdown keeps 100% of the data in every mode.
+Simplified is only the screen: the full scan still runs as in
+super tech, and the full-data Markdown keeps 100% of the data in
+every mode, saved to its numbered report file, never printed.
 On narrow terminals (Termux) lines are wrapped short instead of
 being cut by the screen; long tokens such as flags or hashes are
 never broken.

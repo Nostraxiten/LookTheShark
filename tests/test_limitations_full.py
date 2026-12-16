@@ -242,7 +242,7 @@ def test_full_markdown_100_percent_repeats(tmp_path, capsys):
                    "path": "test.pcap"})
     out = capsys.readouterr().out
     assert "Full data Markdown generated (100%, repeats included" in out
-    full = (tmp_path / "report-full.md").read_text(encoding="utf-8")
+    full = (tmp_path / "report-001-full.md").read_text(encoding="utf-8")
     # Every repeated finding and every packet, nothing trimmed.
     assert full.count("POP3 credential intercepted") == 31
     assert "All findings before aggregation (31)" in full
@@ -250,7 +250,7 @@ def test_full_markdown_100_percent_repeats(tmp_path, capsys):
     assert packet_section.count("same log line") == 30  # detail + readable, x15 packets
     assert "15 |" in packet_section
     # Trimmed report still aggregates.
-    trimmed = (tmp_path / "report.md").read_text(encoding="utf-8")
+    trimmed = (tmp_path / "report-001.md").read_text(encoding="utf-8")
     assert trimmed.count("POP3 credential intercepted") < 31
 
 
@@ -259,8 +259,8 @@ def test_no_full_report_opt_out(tmp_path):
     config = {"format": "md", "output_base": str(tmp_path / "report"),
               "full_report": False}
     build_reports([], config, {"name": "t.pcap", "packets": 0})
-    assert (tmp_path / "report.md").exists()
-    assert not (tmp_path / "report-full.md").exists()
+    assert (tmp_path / "report-001.md").exists()
+    assert not (tmp_path / "report-001-full.md").exists()
 
 
 def test_full_story_untrimmed():

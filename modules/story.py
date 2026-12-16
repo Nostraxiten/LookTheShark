@@ -1207,7 +1207,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
 
     simplified = ["SIMPLIFIED",
                   "The short version, in plain words. This version "
-                  "gives few, simplified data; the full detail is below.",
+                  "gives few, simplified data; the full detail is "
+                  "saved in the report file, not shown here.",
                   _spoof_line, ""]
 
     # Attacks on the network, who to whom, aggregated.
@@ -1307,14 +1308,15 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         except ValueError:
             return (999, ip)
     if domains_by_ip:
-        rows = []
+        # Every domain, no "+N more" cut: this list is the point of
+        # the simplified version. One device per block so narrow
+        # screens wrap the names instead of a padded table cell.
         for ip in sorted(domains_by_ip, key=_ip_key):
-            top = [d for d, _c in domains_by_ip[ip].most_common(10)]
-            sites = [_site_names.get(d, d) for d in top]
-            more = len(domains_by_ip[ip]) - len(top)
-            rows.append((ip, ", ".join(sites)
-                         + (f", and {more} more" if more > 0 else "")))
-        simplified += _table(["IP", "Sites"], rows)
+            ordered = sorted(domains_by_ip[ip].items(),
+                               key=lambda kv: (-kv[1], kv[0]))
+            sites = [_site_names.get(d, d) for d, _c in ordered]
+            simplified.append(f"  {_who(ip)}:")
+            simplified.append("    " + ", ".join(sites))
     else:
         simplified.append("  no sites were seen")
     simplified.append("")
