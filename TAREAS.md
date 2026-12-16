@@ -234,3 +234,41 @@ parsers best-effort por puerto/firma; fixtures sintéticos malformados se
 nombran con la evidencia legible que traigan, sin afirmar estado de
 protocolo completo; RTP por forma en puertos dinámicos; interior de
 túneles contado, no re-narrado.
+
+Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
+- Validación estructural por familia en protocol_story: puerto conocido
+  con estructura rota se nombra malformed con evidencia legible y
+  confianza baja, nunca afirmado limpio. Segmento de continuación
+  TLS/HTTP no es malformado. Lab 100k: 27 tipos malformados nombrados
+  (fixtures sintéticos), megabench SMB2 malformado en masa contado.
+- RTP/RTCP ya no se reclama por forma: RTP exige flujo (>=3 paquetes,
+  mismo SSRC/PT, secuencia y timestamps avanzando) o puerto anunciado
+  por SIP/SDP; RTCP exige tipo 200-204 y longitud exacta. Lo demás se
+  cuenta como RTP-shaped, unconfirmed.
+- Interior de túneles GRE/VXLAN/Geneve re-narrado cuando es legible
+  (inner src->dst protocolo y detalle, cobertura y acción inside
+  tunnel); interior truncado nombrado malformed.
+- Recortador y gigante: salida normal agrega con umbral 10 y dice
+  "there is more in the full-data Markdown" en cada recorte; al final
+  se genera siempre <output>-full.md con 100% de datos, repetidos
+  incluidos (hallazgos pre-agregación, historia sin recortar, archivos
+  extraíbles todos, cada paquete en su línea). --no-full-report lo
+  desactiva. Ruta anunciada en la salida. Wally full 9.001 líneas/1,2M,
+  lab 416k/38M, megabench 505k/83M.
+- Monstruo de Claude pcap_megabench_500k_hard.pcap (40 MB, 500k) a
+  ciegas: 153,7 s pared, 395 líneas, sintético 80/100, cobertura DNS
+  125.401/ICMP 125.034/ARP 124.872/TCP 124.693 y servicios ~9,5k cada
+  uno, sin flag ni texto anómalo enseñados; único hallazgo MITRE ARP
+  spoofing x483 agregado. Zonas que no miraba: canales distribuidos
+  entre identidades falsas, payloads ICMP/DNS codificados en masa,
+  opciones raras, XOR.
+- Caza covert genérica modules/covert.py: identificador constante
+  entre aleatorios, opciones raras/experimentales (TCP 253/254, DHCP
+  privadas, IPv6 experimentales, extensiones NTP), fragmentos
+  ordenables con índice tras identificador constante, etiquetas DNS
+  codificadas distribuidas entre identidades, claves XOR etiquetadas
+  o identificador constante como clave, desencriptado XOR solo con
+  clave en la captura (evidencia y confianza), sin clave se cuenta
+  cifrado sin clave. Tests sintéticos propios tests/test_covert.py.
+- Tests 109/109. Regresión historia: Wally 343 líneas, lab 321 con
+  flag NTP, megabench 450 con flag IPv6.

@@ -167,6 +167,22 @@ def _finding_key(f):
             title_head, norm(f.interpretation))
 
 
+# Every finding that ever passes through aggregation is registered
+# raw, once, so the full-data Markdown can carry 100% of the data
+# (repeats included) even though modules aggregate internally.
+_RAW_FINDINGS = []
+_RAW_SEEN_IDS = set()
+
+
+def reset_raw_findings():
+    _RAW_FINDINGS.clear()
+    _RAW_SEEN_IDS.clear()
+
+
+def raw_findings():
+    return list(_RAW_FINDINGS)
+
+
 def aggregate_findings(findings):
     """Aggregate only when the same finding repeats more than 10 times.
 
@@ -174,6 +190,10 @@ def aggregate_findings(findings):
     is worth naming. Beyond 10, one aggregated line with count and the
     device list replaces the spam, legitimate context once.
     """
+    for f in findings:
+        if id(f) not in _RAW_SEEN_IDS and not getattr(f, "_is_aggregate", False):
+            _RAW_SEEN_IDS.add(id(f))
+            _RAW_FINDINGS.append(f)
     groups = {}
     order = []
     for f in findings:
@@ -195,6 +215,7 @@ def aggregate_findings(findings):
             aggregated.extend(group["items"])
             continue
         f = group["finding"]
+        f._is_aggregate = True
         f.count = group["count"]
         devices = group["devices"][:20]
         f.devices = ", ".join(devices)
@@ -204,11 +225,12 @@ def aggregate_findings(findings):
         else:
             f.title = f"All these devices: {base_title} (x{group['count']})"
         extra = (f" Occurred {group['count']} times; aggregated above the "
-                 "10-repeat threshold, individual detail reviewable above.")
+                 "10-repeat threshold; there is more in the full-data "
+                 "Markdown (100%, repeats included).")
         if devices:
             extra += f" Devices involved: {f.devices}"
             if len(group["devices"]) > 20:
-                extra += f" and {len(group['devices']) - 20} more"
+                extra += f" and {len(group['devices']) - 20} more (there is more in the full-data Markdown)"
             extra += "."
         if "aggregated above the" not in f.description:
             f.description = (f.description.rstrip() + extra).strip()

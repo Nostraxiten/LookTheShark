@@ -40,7 +40,7 @@ class Frame:
         "udp_sport", "udp_dport",
         "arp_op", "arp_hwsrc", "arp_psrc",
         "icmp_type", "dhcp_opts", "dhcp_xid",
-        "dns_id", "dns_qr", "dns_qname", "dns_answers",
+        "dns_id", "dns_qr", "dns_qname", "dns_answers", "options",
     )
 
     def __init__(self):
@@ -69,6 +69,7 @@ class Frame:
         self.dns_qr = -1
         self.dns_qname = ""
         self.dns_answers = ()
+        self.options = ()  # (kind, value) rare-option evidence for covert hunt
 
 
 def _mac(raw):
@@ -143,6 +144,7 @@ def _parse_dhcp(frame, data):
         return
     frame.dhcp_xid = struct.unpack_from(">I", data, 4)[0]
     opts = {}
+    codes = []
     offset = 240
     while offset < len(data):
         code = data[offset]
@@ -155,6 +157,7 @@ def _parse_dhcp(frame, data):
         offset += 1
         value = data[offset:offset + length]
         offset += length
+        codes.append(("dhcp", code))
         if code == 53 and value:
             opts["message-type"] = value[0]
         elif code == 12:
@@ -162,6 +165,7 @@ def _parse_dhcp(frame, data):
         elif code == 60:
             opts["vendor_class_id"] = value
     frame.dhcp_opts = opts
+    frame.options = tuple(codes)
 
 
 def _parse_tcp(frame, data):
@@ -171,6 +175,21 @@ def _parse_tcp(frame, data):
     offset = (data[12] >> 4) * 4
     frame.tcp_flags = data[13]
     frame.tcp_window = struct.unpack_from(">H", data, 14)[0]
+    if offset > 20:
+        opts = []
+        p = 20
+        while p < min(offset, len(data)):
+            kind = data[p]
+            if kind == 0:
+                break
+            if kind == 1:
+                p += 1
+                continue
+            if p + 1 >= len(data) or data[p + 1] < 2:
+                break
+            opts.append(("tcp", kind))
+            p += data[p + 1]
+        frame.options = tuple(opts)
     payload = data[offset:] if 20 <= offset <= len(data) else b""
     frame.payload_len = len(payload)
     # Keep payload (capped) for every port: anomalous text hides in
@@ -189,6 +208,11 @@ def _parse_udp(frame, data):
         _parse_dns(frame, payload)
     if frame.udp_sport in _DHCP_PORTS or frame.udp_dport in _DHCP_PORTS:
         _parse_dhcp(frame, payload)
+    if ((frame.udp_dport == 123 and frame.udp_sport > 1024) or
+            (frame.udp_sport == 123 and frame.udp_dport > 1024)) \
+            and len(payload) > 52:
+        ext_type = struct.unpack_from(">H", payload, 48)[0]
+        frame.options = frame.options + (("ntpext", ext_type),)
 
 
 def _parse_l4(frame, proto, data):
@@ -221,6 +245,21 @@ def _parse_ip(frame, data):
         frame.ip_chksum = struct.unpack_from(">H", data, 10)[0]
         frame.ip_src = str(ipaddress.IPv4Address(data[12:16]))
         frame.ip_dst = str(ipaddress.IPv4Address(data[16:20]))
+        if ihl > 20:
+            opts = []
+            p = 20
+            while p < ihl:
+                kind = data[p]
+                if kind == 0:
+                    break
+                if kind == 1:
+                    p += 1
+                    continue
+                if p + 1 >= ihl or data[p + 1] < 2:
+                    break
+                opts.append(("ipv4opt", kind))
+                p += data[p + 1]
+            frame.options = tuple(opts)
         frag = struct.unpack_from(">H", data, 6)[0]
         if frag & 0x1FFF:  # non-first fragment: no L4 header to trust
             return
@@ -237,6 +276,20 @@ def _parse_ip(frame, data):
         # Walk common extension headers so TCP/UDP behind them still counts.
         while proto in (0, 43, 60) and offset + 2 <= len(data):
             nxt, hdrlen = data[offset], (data[offset + 1] + 1) * 8
+            if proto in (0, 60):  # Hop-by-Hop / Destination options TLVs
+                p = offset + 2
+                end = min(offset + hdrlen, len(data))
+                opts = list(frame.options)
+                while p + 2 <= end:
+                    otype, olen = data[p], data[p + 1]
+                    if otype == 0:  # Pad1
+                        p += 1
+                        continue
+                    # Experimental option types end in 11110 (RFC 4727)
+                    if otype & 0x1F == 0x1E:
+                        opts.append(("ipv6opt", otype))
+                    p += 2 + olen
+                frame.options = tuple(opts)
             proto, offset = nxt, offset + hdrlen
         if proto == 44:  # fragment header
             if offset + 8 <= len(data):

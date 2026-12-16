@@ -180,4 +180,4 @@ def test_aggregation_threshold_ten():
     assert "All these devices expose credentials" in out[0].title
     assert out[0].count == 11
     assert "10.0.0.1" in out[0].devices
-    assert "reviewable above" in out[0].description
+    assert "there is more in the full-data Markdown" in out[0].description

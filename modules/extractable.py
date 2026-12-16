@@ -216,7 +216,8 @@ def format_list(files):
         lines.append(f"  {f['index']}. {f['name']} - {f['size']} bytes - "
                      f"{f['category']} - {f['source']} - sha256 {f['sha256'][:16]}...")
     if len(files) > 50:
-        lines.append(f"  ... and {len(files) - 50} more (executables first, "
+        lines.append(f"  ... and {len(files) - 50} more; there is more in "
+                     "the full-data Markdown (executables first, "
                      "text last; choose by number or all)")
     return "\n".join(lines)
 

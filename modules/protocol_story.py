@@ -3,9 +3,11 @@
 Every protocol family Nox listed gets a translator: who talks to whom,
 what is asked, what is answered, cleartext credentials visible, and
 encrypted traffic counted as encrypted without inventing content.
-Parsers are best-effort and honest: a synthetic/malformed fixture is
-still named by its port/protocol and whatever readable evidence it
-carries, never upgraded into a claim the bytes do not support.
+Structure is validated before a protocol is claimed: a malformed
+fixture on a known port is named malformed, with the readable evidence
+it carries, never upgraded into a claim the bytes do not support.
+RTP is never claimed from packet shape alone (see story flow checks),
+and tunnel interiors (GRE/VXLAN/Geneve) are re-narrated when legible.
 """
 
 import re
@@ -13,7 +15,10 @@ import struct
 
 # status: readable | encrypted | counted
 TCP_SERVICES = {
-    22: ("SSH/SFTP", "encrypted"), 49: ("TACACS+", "encrypted"),
+    21: ("FTP", "readable"), 22: ("SSH/SFTP", "encrypted"),
+    23: ("Telnet", "readable"), 25: ("SMTP", "readable"),
+    49: ("TACACS+", "encrypted"), 80: ("HTTP", "readable"),
+    110: ("POP3", "readable"), 143: ("IMAP", "readable"),
     88: ("Kerberos", "readable"), 389: ("LDAP", "readable"),
     443: ("TLS/HTTPS", "encrypted"), 445: ("SMB2/3", "readable"),
     465: ("SMTPS", "encrypted"), 502: ("Modbus TCP", "readable"),
@@ -282,12 +287,12 @@ def _detail(proto, data, client):
         if proto == "VXLAN":
             if len(data) >= 8:
                 vni = int.from_bytes(data[4:7], "big")
-                return f"tunnel VNI {vni}; inner frame counted, not re-narrated"
+                return f"tunnel VNI {vni}"
             return "tunnel traffic"
         if proto == "Geneve":
             if len(data) >= 8:
                 vni = int.from_bytes(data[4:7], "big")
-                return f"tunnel VNI {vni}; inner frame counted, not re-narrated"
+                return f"tunnel VNI {vni}"
             return "tunnel traffic"
         if proto == "GRE":
             if len(data) >= 4:
@@ -323,7 +328,8 @@ def _detail(proto, data, client):
             if first and sum(ch.isprintable() for ch in first) < len(first) * 0.95:
                 first = ""
             return first or (f"mentioning {', '.join(s[:3])}" if s else "")
-        if proto == "SMTP submission":
+        if proto in ("FTP", "Telnet", "SMTP", "POP3", "IMAP", "HTTP",
+                     "SMTP submission"):
             first = t.strip().splitlines()[0][:90] if t.strip() else ""
             return first
     except Exception:
@@ -331,58 +337,664 @@ def _detail(proto, data, client):
     return f"mentioning {', '.join(s[:3])}" if s else ""
 
 
-def classify(frame):
-    """Return dict(proto, family, status, detail, service_port, client)
-    or None when the frame is not a known family."""
+# ── Structural validation ────────────────────────────────────────────
+# A known port is a hint, not proof. Each family checks the structure
+# its specification requires (magic, version, length fields, opcode
+# ranges). Stream protocols may be segmented across TCP packets, so a
+# declared length longer than this segment is fine; a datagram protocol
+# whose declared length exceeds the datagram is malformed.
+
+_TLS_FAMILY = ("TLS/HTTPS", "SMTPS", "IMAPS", "POP3S", "LDAPS",
+               "MQTTS", "DNS-over-TLS")
+_SIP_METHODS = (b"INVITE", b"ACK", b"BYE", b"CANCEL", b"REGISTER",
+                b"OPTIONS", b"SUBSCRIBE", b"NOTIFY", b"MESSAGE",
+                b"REFER", b"INFO", b"PRACK", b"UPDATE", b"PUBLISH")
+
+
+def _printable_ratio(data):
+    if not data:
+        return 0.0
+    return sum(1 for b in data if 32 <= b < 127 or b in (9, 10, 13)) / len(data)
+
+
+def _ber_length(data, offset):
+    """(declared content length, header bytes) or (None, 0)."""
+    if offset >= len(data):
+        return None, 0
+    first = data[offset]
+    if first < 0x80:
+        return first, 1
+    count = first & 0x7F
+    if count == 0 or count > 4 or offset + 1 + count > len(data):
+        return None, 0
+    return int.from_bytes(data[offset + 1:offset + 1 + count], "big"), 1 + count
+
+
+def _validate(proto, data):
+    """(ok, reason). Empty payload (bare SYN) cannot be judged: ok."""
+    if not data:
+        return True, ""
+    n = len(data)
+    try:
+        if proto in _TLS_FAMILY or (proto == "RDP" and data[:1] in
+                                    (b"\x14", b"\x15", b"\x16", b"\x17")):
+            if data[0] not in (20, 21, 22, 23):
+                # A TCP segment from the middle of a TLS record has no
+                # record header; binary continuation is not malformed.
+                # Readable text on a direct-TLS port is.
+                if _printable_ratio(data) > 0.85:
+                    return False, "readable text on a direct-TLS port, no TLS record header"
+                return True, ""
+            if n < 5:
+                return False, "truncated TLS record header"
+            version = struct.unpack_from(">H", data, 1)[0]
+            length = struct.unpack_from(">H", data, 3)[0]
+            if version not in (0x0300, 0x0301, 0x0302, 0x0303, 0x0304):
+                return False, f"TLS record version 0x{version:04x} does not exist"
+            if length == 0 or length > 18432:
+                return False, f"TLS record length {length} is impossible"
+            return True, ""
+        if proto == "RDP":
+            if data[:2] == b"\x03\x00" and n >= 4:
+                length = struct.unpack_from(">H", data, 2)[0]
+                return (length >= 4, "TPKT length too small" if length < 4 else "")
+            return False, "neither TPKT nor TLS record structure"
+        if proto == "SSH/SFTP":
+            if data.startswith(b"SSH-"):
+                return (b"\n" in data or n < 255), "SSH banner without line end"
+            if _printable_ratio(data) > 0.9:
+                return False, "readable text that is not an SSH banner"
+            if n >= 6:
+                pkt_len = struct.unpack_from(">I", data, 0)[0]
+                padding = data[4]
+                if 5 <= pkt_len <= 35000 and padding < pkt_len:
+                    return True, ""
+            return False, "SSH binary packet length/padding do not fit"
+        if proto == "Kerberos":
+            body = data
+            if n >= 5 and data[0] & 0x80 == 0 and \
+                    struct.unpack_from(">I", data, 0)[0] == n - 4:
+                body = data[4:]  # TCP length prefix
+            if body and body[0] in (0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x7E):
+                length, hdr = _ber_length(body, 1)
+                if length is None:
+                    return False, "Kerberos ASN.1 length is unreadable"
+                return True, ""
+            return False, "no Kerberos ASN.1 application tag (AS/TGS/error)"
+        if proto in ("LDAP", "CLDAP"):
+            if data[0] != 0x30:
+                return False, "LDAP message is not an ASN.1 SEQUENCE"
+            length, hdr = _ber_length(data, 1)
+            if length is None or length == 0:
+                return False, "LDAP SEQUENCE length is unreadable or zero"
+            rest = data[1 + hdr:]
+            if proto == "CLDAP" and 1 + hdr + length > n:
+                return False, "LDAP length exceeds the datagram"
+            if rest and rest[0] != 0x02:
+                return False, "LDAP message has no messageID INTEGER"
+            return True, ""
+        if proto.startswith("RADIUS"):
+            if n < 20:
+                return False, "RADIUS header truncated"
+            code = data[0]
+            length = struct.unpack_from(">H", data, 2)[0]
+            if code not in (1, 2, 3, 4, 5, 11, 12, 13, 21, 29, 40, 41, 42, 43):
+                return False, f"RADIUS code {code} does not exist"
+            if length < 20 or length > n:
+                return False, f"RADIUS length {length} does not fit the datagram"
+            p = 20
+            while p + 2 <= length:
+                alen = data[p + 1]
+                if alen < 2 or p + alen > length:
+                    return False, "RADIUS attribute length overruns the packet"
+                p += alen
+            return (p == length), "RADIUS attributes do not fill the packet"
+        if proto == "TACACS+":
+            if n < 12:
+                return False, "TACACS+ header truncated"
+            if data[0] >> 4 != 0xC or data[0] & 0x0F not in (0, 1):
+                return False, "TACACS+ major/minor version does not exist"
+            if data[1] not in (1, 2, 3):
+                return False, f"TACACS+ packet type {data[1]} does not exist"
+            return True, ""
+        if proto == "SMB2/3":
+            for magic in (b"\xfeSMB", b"\xffSMB"):
+                if magic in data[:5]:
+                    off = data.index(magic)
+                    need = 64 if magic == b"\xfeSMB" else 32
+                    if n - off < need and off == 4 and \
+                            struct.unpack_from(">I", data, 0)[0] & 0xFFFFFF >= need:
+                        return True, ""  # segmented header
+                    if n - off < need:
+                        return False, f"{'SMB2' if need == 64 else 'SMB1'} header truncated"
+                    return True, ""
+            return False, "no SMB magic (\xfeSMB / \xffSMB) at the header"
+        if proto == "NFS/RPC":
+            body = data[4:] if n >= 4 and data[0] & 0x80 else data
+            if len(body) < 24:
+                return False, "RPC header truncated"
+            _xid, msg_type, rpc_vers = struct.unpack_from(">III", body, 0)
+            if msg_type not in (0, 1):
+                return False, f"RPC message type {msg_type} does not exist"
+            if msg_type == 0 and rpc_vers != 2:
+                return False, f"RPC version {rpc_vers} is not 2"
+            return True, ""
+        if proto == "MySQL":
+            if n < 5:
+                return False, "MySQL packet header truncated"
+            length = int.from_bytes(data[0:3], "little")
+            if length == 0:
+                return False, "MySQL packet length is zero"
+            if data[4] == 0x0A or data[4] <= 0x1F or data[4] == 0xFF:
+                return True, ""
+            return False, f"MySQL command/handshake byte 0x{data[4]:02x} is unknown"
+        if proto == "PostgreSQL":
+            if data[:1] in b"QPBDEHSXCFdcp" and n >= 5:
+                length = struct.unpack_from(">I", data, 1)[0]
+                if length < 4:
+                    return False, "PostgreSQL message length too small"
+                return True, ""
+            if n >= 8:
+                length, code = struct.unpack_from(">II", data, 0)
+                if code in (196608, 80877103, 80877104) and length >= 8:
+                    return True, ""
+            return False, "no PostgreSQL message type or startup code"
+        if proto == "Redis":
+            if data[:1] in b"*$-+:":
+                return True, ""
+            first = _text(data).strip().split()
+            known = {"PING", "AUTH", "GET", "SET", "DEL", "HGET", "HSET",
+                     "LPUSH", "RPUSH", "SUBSCRIBE", "PUBLISH", "INFO",
+                     "SELECT", "FLUSHALL", "KEYS", "EXPIRE", "TTL"}
+            if first and first[0].upper() in known:
+                return True, ""
+            return False, "neither RESP framing nor a known Redis command"
+        if proto == "MongoDB":
+            if n < 16:
+                return False, "MongoDB header truncated"
+            length, _req, _resp, opcode = struct.unpack_from("<IIII", data, 0)
+            if length < 16:
+                return False, "MongoDB message length too small"
+            if opcode not in (1, 2001, 2002, 2003, 2004, 2005, 2006, 2007,
+                              2010, 2011, 2012, 2013):
+                return False, f"MongoDB opcode {opcode} does not exist"
+            return True, ""
+        if proto == "NTP":
+            if n < 48:
+                return False, "NTP packet shorter than the 48-byte header"
+            version, mode = (data[0] >> 3) & 7, data[0] & 7
+            if version not in (1, 2, 3, 4):
+                return False, f"NTP version {version} does not exist"
+            if mode not in (1, 2, 3, 4, 5, 6, 7):
+                return False, "NTP mode 0 is reserved"
+            if data[1] > 16:
+                return False, f"NTP stratum {data[1]} is impossible"
+            return True, ""
+        if proto.startswith("SNMP"):
+            if data[0] != 0x30:
+                return False, "SNMP message is not an ASN.1 SEQUENCE"
+            length, hdr = _ber_length(data, 1)
+            if length is None or 1 + hdr + length > n:
+                return False, "SNMP SEQUENCE length exceeds the datagram"
+            rest = data[1 + hdr:]
+            if not rest or rest[0] != 0x02:
+                return False, "SNMP message has no version INTEGER"
+            return True, ""
+        if proto == "Syslog":
+            m = re.match(rb"<(\d{1,3})>", data)
+            if m:
+                return (int(m.group(1)) <= 191), "syslog priority above 191"
+            if _printable_ratio(data) > 0.95 and re.match(
+                    rb"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ", data):
+                return True, ""
+            return False, "no syslog <priority> header or timestamp"
+        if proto == "MQTT":
+            kind = data[0] >> 4
+            if kind == 0 or kind > 14:
+                return False, f"MQTT packet type {kind} does not exist"
+            p, multiplier, remaining = 1, 1, 0
+            while p < n and p <= 4:
+                remaining += (data[p] & 0x7F) * multiplier
+                multiplier *= 128
+                p += 1
+                if not data[p - 1] & 0x80:
+                    break
+            else:
+                return False, "MQTT remaining-length varint never ends"
+            if kind == 1 and b"MQTT" not in data and b"MQIsdp" not in data:
+                return False, "MQTT CONNECT without the MQTT protocol name"
+            return True, ""
+        if proto == "CoAP":
+            if n < 4:
+                return False, "CoAP header truncated"
+            if data[0] >> 6 != 1:
+                return False, f"CoAP version {data[0] >> 6} is not 1"
+            if (data[0] & 0x0F) > 8:
+                return False, "CoAP token length above 8"
+            return True, ""
+        if proto == "AMQP":
+            if data.startswith(b"AMQP"):
+                return (n >= 8), "AMQP protocol header truncated"
+            if data[0] in (1, 2, 3, 4) and n >= 8:
+                size = struct.unpack_from(">I", data, 3)[0]
+                if 7 + size < n and data[7 + size] != 0xCE:
+                    return False, "AMQP frame does not end with 0xCE"
+                return True, ""
+            return False, "neither AMQP header nor AMQP frame"
+        if proto == "Modbus TCP":
+            if n < 8:
+                return False, "Modbus MBAP header truncated"
+            _tid, pid, length = struct.unpack_from(">HHH", data, 0)
+            if pid != 0:
+                return False, f"Modbus protocol identifier {pid} is not 0"
+            if length < 2:
+                return False, "Modbus length too small"
+            func = data[7] & 0x7F
+            if func == 0 or func > 127:
+                return False, "Modbus function code 0 does not exist"
+            return True, ""
+        if proto == "DNP3":
+            if data[:2] != b"\x05\x64":
+                return False, "no DNP3 start bytes 0x0564"
+            if n < 10 or data[2] < 5:
+                return False, "DNP3 frame length too small"
+            return True, ""
+        if proto == "OPC UA":
+            if data[:3] in (b"HEL", b"ACK", b"OPN", b"MSG", b"CLO", b"ERR") \
+                    and data[3:4] in b"CFA":
+                length = struct.unpack_from("<I", data, 4)[0] if n >= 8 else 0
+                if length < 8:
+                    return False, "OPC UA message length too small"
+                return True, ""
+            return False, "no OPC UA message type (HEL/ACK/OPN/MSG/CLO)"
+        if proto == "BACnet/IP":
+            if data[0] != 0x81:
+                return False, "no BACnet BVLC type 0x81"
+            if n < 4:
+                return False, "BACnet BVLC header truncated"
+            length = struct.unpack_from(">H", data, 2)[0]
+            if length != n:
+                return False, f"BACnet BVLC length {length} != datagram {n}"
+            return True, ""
+        if proto == "BGP":
+            if data[:16] != b"\xff" * 16:
+                return False, "no BGP marker of sixteen 0xFF bytes"
+            if n < 19:
+                return False, "BGP header truncated"
+            length, kind = struct.unpack_from(">HB", data, 16)
+            if length < 19 or length > 4096:
+                return False, f"BGP message length {length} is impossible"
+            if kind not in (1, 2, 3, 4, 5):
+                return False, f"BGP message type {kind} does not exist"
+            return True, ""
+        if proto == "OSPF":
+            if n < 24:
+                return False, "OSPF header truncated"
+            if data[0] not in (2, 3):
+                return False, f"OSPF version {data[0]} does not exist"
+            if data[1] not in (1, 2, 3, 4, 5):
+                return False, f"OSPF packet type {data[1]} does not exist"
+            length = struct.unpack_from(">H", data, 2)[0]
+            if length and length < 24:
+                return False, "OSPF packet length too small"
+            return True, ""
+        if proto == "VRRP":
+            if n < 8:
+                return False, "VRRP header truncated"
+            if data[0] >> 4 not in (2, 3) or data[0] & 0x0F != 1:
+                return False, "VRRP version/type is not an advertisement"
+            return True, ""
+        if proto == "SIP":
+            first = data.split(b"\n", 1)[0]
+            if first.startswith(b"SIP/2.0 ") or \
+                    (first.split(b" ")[0] in _SIP_METHODS and b"SIP/2.0" in first):
+                return True, ""
+            return False, "no SIP request/status line"
+        if proto == "STUN/TURN":
+            if n < 20 or data[4:8] != b"\x21\x12\xa4\x42":
+                return False, "no STUN magic cookie"
+            if data[0] & 0xC0:
+                return False, "STUN top two bits are not zero"
+            length = struct.unpack_from(">H", data, 2)[0]
+            if length % 4 or 20 + length > n:
+                return False, "STUN length is not a multiple of 4 within the datagram"
+            return True, ""
+        if proto == "QUIC/HTTP/3":
+            if data[0] & 0x80:
+                if n < 7:
+                    return False, "QUIC long header truncated"
+                version = struct.unpack_from(">I", data, 1)[0]
+                dcid_len = data[5]
+                if dcid_len > 20 or 6 + dcid_len > n:
+                    return False, "QUIC destination connection ID overruns the packet"
+                return True, ""
+            if not data[0] & 0x40:
+                return False, "QUIC fixed bit is not set"
+            return True, ""
+        if proto == "WireGuard":
+            lengths = {1: 148, 2: 92, 3: 64}
+            if data[0] not in (1, 2, 3, 4) or data[1:4] != b"\x00\x00\x00":
+                return False, "no WireGuard message type with zero reserved bytes"
+            if data[0] in lengths and n != lengths[data[0]]:
+                return False, f"WireGuard type {data[0]} must be {lengths[data[0]]} bytes, is {n}"
+            if data[0] == 4 and n < 32:
+                return False, "WireGuard transport packet too small"
+            return True, ""
+        if proto == "OpenVPN":
+            opcode = data[0] >> 3
+            if opcode < 1 or opcode > 10:
+                return False, f"OpenVPN opcode {opcode} does not exist"
+            return True, ""
+        if proto in ("IPsec ESP", "IPsec NAT-T"):
+            if n < 8:
+                return False, "ESP header truncated"
+            if struct.unpack_from(">I", data, 0)[0] == 0:
+                return False, "ESP SPI is zero"
+            return True, ""
+        if proto == "IKE/IPsec":
+            if n < 28:
+                return False, "IKE header truncated"
+            if data[17] not in (0x10, 0x20):
+                return False, "IKE version byte does not exist"
+            length = struct.unpack_from(">I", data, 24)[0]
+            if length < 28 or length > n:
+                return False, "IKE length does not fit the datagram"
+            return True, ""
+        if proto == "IPsec AH":
+            if n < 12:
+                return False, "AH header truncated"
+            return True, ""
+        if proto == "GRE":
+            if n < 4:
+                return False, "GRE header truncated"
+            if data[0] & 0xF8 and not data[0] & 0x80:
+                pass
+            if data[1] & 0x07:
+                return False, f"GRE version {data[1] & 7} is not 0"
+            return True, ""
+        if proto == "VXLAN":
+            if n < 8:
+                return False, "VXLAN header truncated"
+            if not data[0] & 0x08:
+                return False, "VXLAN I flag (VNI present) is not set"
+            return True, ""
+        if proto == "Geneve":
+            if n < 8:
+                return False, "Geneve header truncated"
+            if data[0] >> 6 != 0:
+                return False, f"Geneve version {data[0] >> 6} is not 0"
+            if 8 + (data[0] & 0x3F) * 4 > n:
+                return False, "Geneve options overrun the packet"
+            return True, ""
+        if proto == "gRPC":
+            if data.startswith(b"PRI * HTTP/2"):
+                return True, ""
+            if n >= 9:
+                length = int.from_bytes(data[0:3], "big")
+                if data[3] <= 9 and length <= 16777215:
+                    return True, ""
+            return False, "no HTTP/2 preface or frame header"
+        if proto == "TFTP":
+            if n < 2:
+                return False, "TFTP header truncated"
+            opcode = struct.unpack_from(">H", data, 0)[0]
+            if opcode not in (1, 2, 3, 4, 5, 6):
+                return False, f"TFTP opcode {opcode} does not exist"
+            if opcode in (1, 2) and b"\x00" not in data[2:]:
+                return False, "TFTP request filename is not null-terminated"
+            return True, ""
+        if proto in ("DNS", "mDNS", "LLMNR", "NBNS", "CLDAP"):
+            if proto == "CLDAP":
+                return _validate("LDAP", data)
+            if n < 12:
+                return False, "DNS header truncated"
+            qd, an, ns, ar = struct.unpack_from(">HHHH", data, 4)
+            if qd + an + ns + ar == 0:
+                return False, "DNS header claims no questions or records"
+            return True, ""
+        if proto == "DHCP":
+            if n < 240 or data[236:240] != b"\x63\x82\x53\x63":
+                return False, "no BOOTP magic cookie"
+            return True, ""
+        if proto == "HTTP":
+            first = data.split(b"\n", 1)[0]
+            if first.startswith((b"GET ", b"POST ", b"PUT ", b"DELETE ",
+                                 b"HEAD ", b"OPTIONS ", b"PATCH ", b"HTTP/")):
+                return True, ""
+            # Header/body continuation segments are readable text too.
+            if _printable_ratio(data) > 0.85:
+                return True, ""
+            return False, "HTTP payload is not readable text"
+        if proto in ("FTP", "Telnet", "SMTP", "POP3", "IMAP"):
+            if _printable_ratio(data) > 0.85:
+                return True, ""
+            return False, f"{proto} payload is not readable text"
+        if proto == "HTTP":
+            first = data.split(b"\n", 1)[0]
+            if first.startswith((b"GET ", b"POST ", b"PUT ", b"DELETE ",
+                                 b"HEAD ", b"OPTIONS ", b"PATCH ", b"HTTP/")):
+                return True, ""
+            # Header/body continuation segments are readable text too.
+            if _printable_ratio(data) > 0.85:
+                return True, ""
+            return False, "HTTP payload is not readable text"
+        if proto in ("FTP", "Telnet", "SMTP", "POP3", "IMAP"):
+            if _printable_ratio(data) > 0.85:
+                return True, ""
+            return False, f"{proto} payload is not readable text"
+        if proto == "SMTP submission":
+            first = data.split(b"\n", 1)[0].upper()
+            if first.startswith((b"EHLO", b"HELO", b"MAIL", b"RCPT", b"DATA",
+                                 b"AUTH", b"STARTTLS", b"QUIT", b"220", b"250")):
+                return True, ""
+            return False, "no SMTP command or greeting"
+        if proto in ("SSDP", "RTSP"):
+            first = data.split(b"\n", 1)[0]
+            if b"HTTP/" in first or first.startswith(
+                    (b"NOTIFY", b"M-SEARCH", b"OPTIONS", b"DESCRIBE",
+                     b"SETUP", b"PLAY", b"TEARDOWN")):
+                return True, ""
+            return False, f"no {proto} request/status line"
+        if proto == "IRC":
+            if _printable_ratio(data) > 0.95 and re.match(
+                    rb"(:\S+ )?(NICK|USER|JOIN|PRIVMSG|PING|PONG|QUIT|\d{3})\b", data):
+                return True, ""
+            return False, "no IRC command line"
+        if proto == "IPP":
+            if data.startswith((b"POST", b"HTTP/")) or \
+                    (n >= 4 and data[0] in (1, 2) and data[1] in (0, 1)):
+                return True, ""
+            return False, "no IPP version or HTTP framing"
+        if proto == "Elasticsearch":
+            if data.startswith((b"GET", b"POST", b"PUT", b"DELETE", b"HEAD",
+                                b"HTTP/", b"{")):
+                return True, ""
+            return False, "no HTTP/JSON framing"
+        if proto == "S7comm":
+            if data[:2] == b"\x03\x00" or b"\x32" in data[:8]:
+                return True, ""
+            return False, "no TPKT/COTP framing for S7comm"
+        if proto in ("NetFlow", "IPFIX"):
+            version = struct.unpack_from(">H", data, 0)[0] if n >= 2 else 0
+            expected = (5, 9) if proto == "NetFlow" else (10,)
+            if version not in expected:
+                return False, f"{proto} version {version} does not exist"
+            return True, ""
+        if proto == "GTP-U":
+            if data[0] >> 5 != 1:
+                return False, "GTP-U version is not 1"
+            return True, ""
+        if proto == "SCTP":
+            if n < 12:
+                return False, "SCTP common header truncated"
+            return True, ""
+        if proto in ("ICMP", "ICMPv6"):
+            return True, ""
+        if proto == "LLDP":
+            if n < 2 or data[0] >> 1 != 1:
+                return False, "LLDP does not start with a chassis ID TLV"
+            return True, ""
+        if proto == "802.1X/EAPOL":
+            if n < 4 or data[0] not in (1, 2, 3):
+                return False, "EAPOL version does not exist"
+            return True, ""
+        if proto == "LACP":
+            if data[0] != 1:
+                return False, "LACP subtype is not 1"
+            return True, ""
+    except Exception:
+        return False, "structure could not be parsed"
+    # Families without a structural rule yet: readable text on a binary
+    # service port is suspicious, anything else passes unjudged.
+    return True, ""
+
+
+def _tunnel_inner(proto, data, frame, depth):
+    """Parse a tunnel interior; return (detail_suffix, inner_info|None).
+
+    inner_info is a classify() dict for the inner packet plus src/dst,
+    so the story can count and narrate it. Truncated interiors are
+    named malformed, never silently counted.
+    """
+    from modules.frames import Frame, parse_frame, _parse_ip
+    inner_raw = None
+    inner_kind = ""
+    try:
+        if proto == "GRE":
+            if len(data) < 4:
+                return "; inner frame truncated", None
+            flags, ethertype = struct.unpack_from(">HH", data, 0)
+            offset = 4
+            if flags & 0x8000:
+                offset += 4  # checksum + reserved
+            if flags & 0x2000:
+                offset += 4  # key
+            if flags & 0x1000:
+                offset += 4  # sequence
+            inner_raw = data[offset:]
+            inner_kind = {0x0800: "ip", 0x86DD: "ip"}.get(ethertype, "")
+            if not inner_kind:
+                return (f"; inner ethertype 0x{ethertype:04x} counted, "
+                        "not translated"), None
+        elif proto == "VXLAN":
+            inner_raw, inner_kind = data[8:], "ethernet"
+        elif proto == "Geneve":
+            offset = 8 + (data[0] & 0x3F) * 4
+            ethertype = struct.unpack_from(">H", data, 2)[0]
+            inner_raw = data[offset:]
+            inner_kind = "ethernet" if ethertype == 0x6558 else \
+                "ip" if ethertype in (0x0800, 0x86DD) else ""
+            if not inner_kind:
+                return (f"; inner protocol 0x{ethertype:04x} counted, "
+                        "not translated"), None
+        else:
+            return "", None
+        if inner_kind == "ethernet":
+            if len(inner_raw) < 14:
+                return "; inner Ethernet frame truncated (malformed)", None
+            inner_frame = parse_frame(inner_raw, 1, frame.time)
+        else:
+            if len(inner_raw) < 20 or inner_raw[0] >> 4 not in (4, 6):
+                return "; inner IP packet truncated or not IP (malformed)", None
+            inner_frame = Frame()
+            inner_frame.time = frame.time
+            inner_frame.eth_src = frame.eth_src
+            _parse_ip(inner_frame, inner_raw)
+            if not (inner_frame.ip_src or inner_frame.ip6_src):
+                return "; inner IP header malformed", None
+        src = inner_frame.ip_src or inner_frame.ip6_src
+        dst = inner_frame.ip_dst or inner_frame.ip6_dst
+        if inner_frame.arp_op >= 0:
+            info = {"proto": "ARP", "status": "counted",
+                    "detail": f"ARP claim for {inner_frame.arp_psrc}",
+                    "service_port": 0, "client": True, "valid": True}
+        else:
+            info = classify(inner_frame, _depth=depth + 1) if depth < 2 else None
+        if info is None:
+            if inner_frame.tcp_sport >= 0:
+                what = f"TCP {inner_frame.tcp_sport}->{inner_frame.tcp_dport}"
+            elif inner_frame.udp_sport >= 0:
+                what = f"UDP {inner_frame.udp_sport}->{inner_frame.udp_dport}"
+            else:
+                what = f"IP protocol {inner_frame.ip_proto}"
+            return (f"; inner {src} -> {dst} {what} counted, "
+                    "not translated"), None
+        info = dict(info)
+        info["src"], info["dst"] = src, dst
+        suffix = f"; inner {src} -> {dst} {info['proto']}"
+        if info["detail"]:
+            suffix += f": {info['detail']}"
+        return suffix, info
+    except Exception:
+        return "; inner frame could not be parsed (malformed)", None
+
+
+def classify(frame, _depth=0):
+    """Return dict(proto, status, detail, service_port, client, valid,
+    malformed_reason, inner) or None when the frame is not a known
+    family. A known port with broken structure returns the family
+    named malformed (status "malformed", valid False) with its
+    readable evidence, never a clean claim. RTP/RTCP are not claimed
+    here at all: shape alone is not evidence (story flow checks do).
+    """
     data = frame.payload or b""
     # Signature overrides first: the bytes outrank the port guess.
     if data.startswith(b"PRI * HTTP/2.0"):
         return {"proto": "HTTP/2", "status": "readable",
                 "detail": "HTTP/2 client preface; frames follow",
-                "service_port": frame.tcp_dport, "client": True}
+                "service_port": frame.tcp_dport, "client": True,
+                "valid": True, "malformed_reason": "", "inner": None}
     if b"Upgrade: websocket" in data or b"Sec-WebSocket-Key" in data:
         return {"proto": "WebSocket", "status": "readable",
                 "detail": "HTTP upgrade to WebSocket",
-                "service_port": frame.tcp_dport, "client": True}
+                "service_port": frame.tcp_dport, "client": True,
+                "valid": True, "malformed_reason": "", "inner": None}
+
+    def judged(proto, status, port, client):
+        ok, reason = _validate(proto, data)
+        detail = _detail(proto, data, client)
+        inner = None
+        if proto in ("GRE", "VXLAN", "Geneve") and data:
+            suffix, inner = _tunnel_inner(proto, data, frame, _depth)
+            detail = (detail + suffix) if detail else suffix.lstrip("; ")
+            if "malformed" in suffix and ok:
+                ok, reason = False, "tunnel interior is malformed"
+        if not ok:
+            evidence = detail or (", ".join(_strings(data, limit=3))
+                                  if data else "")
+            detail = (f"malformed {proto}-shaped traffic: {reason}"
+                      + (f"; readable evidence: {evidence}" if evidence else ""))
+            return {"proto": proto, "status": "malformed", "detail": detail,
+                    "service_port": port, "client": client, "valid": False,
+                    "malformed_reason": reason, "inner": inner}
+        return {"proto": proto, "status": status, "detail": detail,
+                "service_port": port, "client": client, "valid": True,
+                "malformed_reason": "", "inner": inner}
+
     if frame.tcp_sport >= 0:
         for port, client in ((frame.tcp_dport, True), (frame.tcp_sport, False)):
             if port in TCP_SERVICES:
                 proto, status = TCP_SERVICES[port]
-                return {"proto": proto, "status": status,
-                        "detail": _detail(proto, data, client),
-                        "service_port": port, "client": client}
-        # RTP/RTCP have dynamic ports; only claim them by shape on UDP.
+                return judged(proto, status, port, client)
         return None
     if frame.udp_sport >= 0:
         for port, client in ((frame.udp_dport, True), (frame.udp_sport, False)):
             if port in UDP_SERVICES:
                 proto, status = UDP_SERVICES[port]
-                return {"proto": proto, "status": status,
-                        "detail": _detail(proto, data, client),
-                        "service_port": port, "client": client}
-        if len(data) >= 12 and data[0] >> 6 == 2:
-            pt = data[1] & 0x7F
-            if 72 <= pt <= 76 and data[1] & 0x80:
-                return {"proto": "RTCP", "status": "counted",
-                        "detail": f"report type {data[1]}",
-                        "service_port": frame.udp_dport, "client": True}
-            seq = struct.unpack_from(">H", data, 2)[0]
-            return {"proto": "RTP", "status": "counted",
-                    "detail": f"media payload type {pt} seq {seq}; media counted, not decoded",
-                    "service_port": frame.udp_dport, "client": True}
+                return judged(proto, status, port, client)
+        # Dynamic-port UDP is not claimed by shape: RTP/RTCP need flow
+        # evidence, which only the story engine can see across packets.
         return None
     proto_num = frame.ip_proto if frame.ip_src else frame.ip6_next
     if proto_num in IP_PROTOCOLS:
         proto, status = IP_PROTOCOLS[proto_num]
-        return {"proto": proto, "status": status,
-                "detail": _detail(proto, data, True),
-                "service_port": proto_num, "client": True}
+        return judged(proto, status, proto_num, True)
     if frame.eth_type in ETHERTYPES:
         proto, status = ETHERTYPES[frame.eth_type]
-        detail = ""
-        if proto == "LLDP":
+        info = judged(proto, status, frame.eth_type, True)
+        if proto == "LLDP" and info["valid"] and not info["detail"]:
             strs = _strings(data, limit=4)
-            detail = f"neighbour announcement mentioning {', '.join(strs)}" if strs else ""
-        return {"proto": proto, "status": status, "detail": detail,
-                "service_port": frame.eth_type, "client": True}
+            if strs:
+                info["detail"] = f"neighbour announcement mentioning {', '.join(strs)}"
+        return info
     return None

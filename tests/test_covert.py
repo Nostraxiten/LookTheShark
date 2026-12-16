@@ -1,0 +1,121 @@
+"""Generic covert-channel hunt: constant identifiers, rare options,
+orderable fragments, XOR only when the key is in the capture.
+Synthetic case built for this test, distinct from any external pcap.
+"""
+import random
+
+_rng = random.Random(20261216)
+
+
+def urandom(n):
+    return _rng.randbytes(n)
+import struct
+
+from modules.covert import hunt
+from modules.frames import Frame
+from modules.story import analyze_packets
+
+MAC = "aa:bb:cc:dd:ee:01"
+
+
+def frame(udp=None, tcp=None, proto=-1, payload=b"", when=1000.0,
+          src="10.0.0.5", dst="10.0.0.9", options=(), dns_qname=""):
+    fr = Frame()
+    fr.time = when
+    fr.eth_src, fr.eth_dst, fr.eth_type = MAC, "aa:bb:cc:dd:ee:02", 0x0800
+    fr.ip_src, fr.ip_dst = src, dst
+    fr.ip_proto = proto
+    if udp:
+        fr.udp_sport, fr.udp_dport = 40000, udp
+    if tcp:
+        fr.tcp_sport, fr.tcp_dport = 40000, tcp
+        fr.tcp_flags = 0x18
+    fr.payload, fr.payload_len = payload, len(payload)
+    fr.options = options
+    fr.dns_qname = dns_qname
+    return fr
+
+
+def xor(data, key):
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+
+def test_xor_decrypted_only_with_key_in_capture():
+    key = b"zebra-42"
+    plaintext = (b"meet at the old bridge at dawn and bring "
+                 b"FLAG{synthetic_covert_hunt_works}")
+    chunks = [plaintext[i:i + 18] for i in range(0, len(plaintext), 18)]
+    packets = []
+    # Key hiding in an anomalous place: a rare UDP port, labelled.
+    packets.append(frame(udp=9997, payload=b"note xor-key: zebra-42 ok",
+                         when=999.0))
+    # Orderable fragments, shuffled, constant identifier among noise.
+    order = list(range(len(chunks)))[::-1]
+    for n, idx in enumerate(order):
+        payload = b"K7X9" + bytes([idx + 1]) + xor(chunks[idx], key) \
+            + urandom(6)
+        packets.append(frame(udp=9999, payload=payload, when=1000 + n))
+    # Enough random-looking payloads for the constant identifier shape.
+    for n in range(6):
+        packets.append(frame(udp=9999, when=1010 + n,
+                             payload=b"K7X9" + urandom(40)))
+    findings = hunt(packets)
+    kinds = {f["kind"] for f in findings}
+    assert "constant_identifier" in kinds
+    decrypted = [f for f in findings if f["kind"] == "xor_decrypted"]
+    assert decrypted, findings
+    assert "old bridge" in decrypted[0]["decrypted"] or \
+        "FLAG{synthetic_covert_hunt_works}" in decrypted[0]["decrypted"]
+    assert "key" in decrypted[0]["evidence"]
+
+
+def test_encrypted_without_key_counted_not_invented():
+    packets = [frame(udp=9998, payload=urandom(64), when=1000 + i)
+               for i in range(8)]
+    findings = hunt(packets)
+    kinds = {f["kind"] for f in findings}
+    assert "xor_decrypted" not in kinds
+    assert "encrypted_no_key" in kinds
+    item = [f for f in findings if f["kind"] == "encrypted_no_key"][0]
+    assert "no key" in item["title"]
+    assert item["decrypted"] == ""
+
+
+def test_rare_experimental_options_named():
+    packets = [
+        frame(tcp=443, payload=b"\x16\x03\x03\x00\x10" + b"\x00" * 16,
+              options=(("tcp", 254),)),
+        frame(udp=67, payload=b"\x00" * 240, options=(("dhcp", 224),),
+              when=1001.0),
+        frame(udp=123, payload=bytes([0x23, 2]) + b"\x00" * 46
+              + struct.pack(">HH", 0x9999, 8) + b"\x01\x02\x03\x04",
+              options=(("ntpext", 0x9999),), when=1002.0),
+    ]
+    findings = hunt(packets)
+    rare = [f for f in findings if f["kind"] == "rare_option"]
+    assert len(rare) >= 3
+    assert any("experimental" in f["title"] for f in rare)
+
+
+def test_distributed_dns_labels_across_identities():
+    packets = []
+    for i in range(30):
+        label = urandom(10).hex()
+        packets.append(frame(
+            udp=53, when=1000 + i, src=f"10.0.1.{i + 1}",
+            payload=b"\x00" * 12, dns_qname=f"{label}.cdn-example.net"))
+    findings = hunt(packets)
+    assert any(f["kind"] == "covert_dns_distributed" for f in findings)
+
+
+def test_story_shows_covert_section():
+    key = b"zebra-42"
+    plaintext = b"the package is under the third bench FLAG{story_covert_ok}"
+    packets = [frame(udp=9997, payload=b"xor-key: zebra-42", when=999.0),
+               frame(udp=9999, payload=xor(plaintext, key), when=1000.0)]
+    packets += [frame(udp=9999, payload=urandom(48), when=1001 + i)
+                for i in range(5)]
+    text, findings, _devices, _mails = analyze_packets(packets)
+    assert "COVERT CHANNEL HUNT" in text
+    assert "FLAG{story_covert_ok}" in text
+    assert any(f.pattern == "xor_decrypted_covert" for f in findings)

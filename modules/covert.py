@@ -1,0 +1,466 @@
+"""
+modules/covert.py — Generic covert-channel hunt.
+
+Looks for the shapes covert channels take, without hardcoding any
+capture: constant identifiers sitting among random-looking bytes,
+rare/experimental options, orderable fragments, and XOR keys hiding
+in anomalous places. XOR decryption happens only when the key itself
+appears in the capture, with the key's evidence cited; encrypted
+payloads with no key in the capture are counted as encrypted without
+a key, never invented. Every claim carries evidence and honest
+confidence: a decrypted readable sentence is strong, a constant
+identifier is only a shape worth a human look.
+"""
+
+import math
+import re
+import struct
+from collections import Counter, defaultdict
+
+_FLAG_RE = re.compile(rb"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]{3,120}\}")
+_KEY_LABEL_RE = re.compile(
+    rb"(?i)(?:xor[-_ ]?key|key|clave|password|passwd|secret)\s*[:=]\s*"
+    rb"([!-~]{2,32})")
+_TOKEN_RE = re.compile(rb"[A-Za-z0-9_\-]{4,32}")
+_COMMON_TOKENS = {
+    b"http", b"https", b"host", b"user", b"agent", b"content", b"type",
+    b"length", b"server", b"client", b"example", b"windows", b"linux",
+    b"mozilla", b"accept", b"connection", b"keep", b"alive", b"data",
+    b"true", b"false", b"null", b"index", b"html", b"text",
+    b"krbtgt", b"kerberos", b"realm", b"principal", b"ticket",
+}
+# Rare/experimental option identifiers worth naming wherever they sit.
+_RARE_TCP_OPTIONS = {8: "TCP timestamps (normal)", 34: "TCP Fast Open",
+                     254: "TCP experimental option 254",
+                     253: "TCP experimental option 253"}
+_RARE_DHCP_OPTIONS = {224: "private/experimental DHCP option",
+                      225: "private/experimental DHCP option",
+                      254: "private/experimental DHCP option"}
+
+
+def _entropy(data):
+    if not data:
+        return 0.0
+    counts = Counter(data)
+    n = len(data)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _printable_ratio(data):
+    if not data:
+        return 0.0
+    return sum(1 for b in data if 32 <= b < 127 or b in (9, 10, 13)) / len(data)
+
+
+def _proto_key(fr):
+    if fr.tcp_sport >= 0:
+        low = min(fr.tcp_sport, fr.tcp_dport)
+        return f"TCP/{low}" if low <= 1024 else \
+            f"TCP/{min(fr.tcp_sport, fr.tcp_dport)}-{max(fr.tcp_sport, fr.tcp_dport)}"
+    if fr.udp_sport >= 0:
+        low = min(fr.udp_sport, fr.udp_dport)
+        return f"UDP/{low}" if low <= 1024 else \
+            f"UDP/{min(fr.udp_sport, fr.udp_dport)}-{max(fr.udp_sport, fr.udp_dport)}"
+    if fr.ip6_src:
+        return f"IPv6 next-header {fr.ip6_next}"
+    if fr.ip_src:
+        return f"IP protocol {fr.ip_proto}"
+    return f"ethertype 0x{fr.eth_type:04x}"
+
+
+def _xor(data, key):
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+
+def _plaintext_score(data):
+    """0..1: how much this looks like readable human text."""
+    if len(data) < 8:
+        return 0.0
+    ratio = _printable_ratio(data)
+    if _FLAG_RE.search(data) and ratio >= 0.75:
+        return 1.4
+    if ratio < 0.85:
+        return ratio * 0.5
+    text = data.decode("utf-8", "replace")
+    score = ratio
+    if " " in text:
+        score += 0.15
+    if _FLAG_RE.search(data):
+        score += 0.5
+    words = re.findall(r"[A-Za-z]{3,}", text)
+    if len(words) >= 3 and ratio >= 0.9:
+        score += 0.15
+    return min(score, 1.5)
+
+
+def hunt(frames, max_groups=400, sample_per_group=200):
+    """Return list of covert findings (dicts), evidence first.
+
+    Each: kind, title, detail, evidence, confidence, proto, src, dst,
+    when, decrypted (optional verbatim plaintext).
+    """
+    frames = list(frames)
+    findings = []
+    groups = defaultdict(list)
+    key_candidates = []   # (key bytes, evidence, proto, src, dst, when)
+    rare_options = Counter()
+    rare_option_evidence = {}
+
+    for fr in frames:
+        payload = fr.payload or b""
+        proto = _proto_key(fr)
+        src = fr.ip_src or fr.ip6_src
+        dst = fr.ip_dst or fr.ip6_dst
+        # Rare/experimental options the frame parser retained.
+        for kind, value in getattr(fr, "options", ()) or ():
+            label = None
+            if kind == "tcp" and value in (253, 254):
+                label = _RARE_TCP_OPTIONS[value]
+            elif kind == "dhcp" and value >= 224:
+                label = f"private/experimental DHCP option {value}"
+            elif kind == "ipv6opt":
+                label = f"experimental IPv6 option type 0x{value:02x}"
+            elif kind == "ipv6ext":
+                label = f"IPv6 extension header {value}"
+            elif kind == "ipv4opt":
+                label = f"IPv4 option {value}"
+            elif kind == "ntpext":
+                label = f"NTP extension field type 0x{value:04x}"
+            elif kind == "dnsopt":
+                label = f"EDNS option code {value}"
+            if label:
+                family = label.split(" type ")[0].split(" option ")[0]
+                rare_options[(proto, family)] += 1
+                entry = rare_option_evidence.setdefault(
+                    (proto, family), (fr.time, src, dst, set()))
+                entry[3].add(label)
+        if not payload or not src:
+            continue
+        if len(groups[proto]) < sample_per_group or proto not in groups:
+            groups[proto].append(fr)
+        # Explicitly labelled keys anywhere in the capture.
+        m = _KEY_LABEL_RE.search(payload)
+        if m:
+            key = m.group(1).strip().strip(b"\"'.,;")
+            if 2 <= len(key) <= 32:
+                key_candidates.append(
+                    (key, f"labelled key in {proto} payload from {src}",
+                     proto, src, dst, fr.time))
+
+    for (proto, family), count in rare_options.most_common(20):
+        when, src, dst, examples = rare_option_evidence[(proto, family)]
+        label = family
+        findings.append({
+            "kind": "rare_option",
+            "title": f"Rare/experimental option: {label} in {proto}",
+            "detail": (f"{label} appears {count} time(s) in {proto} "
+                       f"(e.g. {', '.join(sorted(examples)[:4])}). Rare "
+                       "options are a classic covert-channel carrier; they "
+                       "can also be a vendor extension. The option is "
+                       "named, its meaning is not invented."),
+            "evidence": f"{src} -> {dst} via {proto} x{count}",
+            "confidence": "low", "proto": proto, "src": src, "dst": dst,
+            "when": when, "decrypted": ""})
+
+    # Distributed DNS covert shape: many unique long encoded labels
+    # under one parent domain, even when every query wears a different
+    # identity so per-device exfiltration logic sees one query each.
+    dns_parents = {}
+    for fr in frames:
+        qname = getattr(fr, "dns_qname", "") or ""
+        labels = qname.split(".")
+        if fr.udp_dport == 53 and len(labels) >= 3:
+            parent = ".".join(labels[-2:])
+            entry = dns_parents.setdefault(parent, {"labels": [], "frame": fr})
+            if len(entry["labels"]) < 5000:
+                entry["labels"].append(labels[0])
+    dns_ciphertexts = []
+    for parent, entry in dns_parents.items():
+        labels = entry["labels"]
+        long_labels = [l for l in labels if len(l) >= 12]
+        unique = set(long_labels)
+        hexish = [l for l in long_labels
+                  if re.fullmatch(r"[0-9a-fA-F]+", l) and len(l) % 2 == 0]
+        if len(long_labels) >= 20 and len(unique) >= 20 and \
+                len(unique) / max(len(long_labels), 1) >= 0.8:
+            fr = entry["frame"]
+            findings.append({
+                "kind": "covert_dns_distributed",
+                "title": (f"Distributed encoded DNS labels under {parent}: "
+                          f"{len(unique)} unique long subdomains"),
+                "detail": (f"{len(long_labels)} sampled queries carry long, mostly "
+                           f"unique encoded labels under {parent} "
+                           f"({len(hexish)} hexadecimal-shaped), spread "
+                           "across identities so no single device looks "
+                           "like the exfiltrator. That shape is a covert "
+                           "channel candidate; a CDN or anti-spam lookup "
+                           "service is the legitimate alternative."),
+                "evidence": f"*.{parent} x{len(long_labels)} unique labels",
+                "confidence": "medium", "proto": "UDP/53",
+                "src": fr.ip_src or fr.ip6_src,
+                "dst": fr.ip_dst or fr.ip6_dst, "when": fr.time,
+                "decrypted": ""})
+            if len(hexish) >= 20:
+                try:
+                    joined = "".join(hexish[:500])
+                    dns_ciphertexts.append(
+                        ("UDP/53", bytes.fromhex(joined[:8192]), fr))
+                except ValueError:
+                    pass
+
+    # Constant identifiers among random-looking bytes, and orderable
+    # fragments, per protocol group. Known encrypted services are not
+    # "encrypted without a key" news; known readable services are not
+    # constant-identifier news.
+    _known_encrypted = {"TCP/443", "TCP/22", "TCP/636", "TCP/993",
+                        "TCP/995", "TCP/465", "TCP/853", "TCP/8883",
+                        "TCP/3389", "TCP/1194", "UDP/443", "UDP/500",
+                        "UDP/4500", "UDP/1194", "UDP/51820",
+                        "IP protocol 50"}
+    _known_readable = {"TCP/21", "TCP/23", "TCP/25", "TCP/80", "TCP/110",
+                       "TCP/143", "TCP/389", "TCP/445", "TCP/587",
+                       "TCP/1883", "TCP/3306", "TCP/5432", "TCP/6379",
+                       "TCP/5060", "UDP/5060", "UDP/161", "UDP/162",
+                       "TCP/88", "UDP/88", "TCP/179", "TCP/502",
+                       "TCP/2049", "TCP/27017", "TCP/4840", "TCP/5672",
+                       "TCP/20000"}
+    encrypted_groups = []
+    for proto, group in list(groups.items())[:max_groups]:
+        payloads = [fr.payload for fr in group if fr.payload]
+        if len(payloads) < 3:
+            continue
+        avg_entropy = sum(_entropy(p[:256]) for p in payloads[:50]) / \
+            min(len(payloads), 50)
+        readable = sum(_printable_ratio(p) for p in payloads[:50]) / \
+            min(len(payloads), 50)
+        # Short random payloads cap out near 6 bits/byte by sample
+        # size alone; 5.2 with low readability already means noise.
+        looks_encrypted = avg_entropy >= 5.2 and readable < 0.75
+        if looks_encrypted and proto not in _known_encrypted:
+            encrypted_groups.append((proto, group))
+
+        # Repeated readable token while the rest looks random.
+        if (looks_encrypted or (avg_entropy >= 4.5 and readable < 0.85)) and \
+                proto not in _known_encrypted and proto not in _known_readable:
+            token_counts = Counter()
+            token_frame = {}
+            for fr in group:
+                seen = set()
+                for m in _TOKEN_RE.finditer(fr.payload):
+                    token = m.group(0)
+                    if token.lower() in _COMMON_TOKENS or token in seen:
+                        continue
+                    if not any(65 <= b <= 90 or 97 <= b <= 122 for b in token):
+                        continue
+                    seen.add(token)
+                    token_counts[token] += 1
+                    token_frame.setdefault(token, fr)
+            for token, count in token_counts.most_common(5):
+                if count < 3 or count < len(payloads) * 0.5:
+                    continue
+                fr = token_frame[token]
+                findings.append({
+                    "kind": "constant_identifier",
+                    "title": (f"Constant identifier among random bytes: "
+                              f"{token.decode('utf-8', 'replace')} in {proto}"),
+                    "detail": (f"The identifier "
+                               f"\"{token.decode('utf-8', 'replace')}\" repeats "
+                               f"in {count}/{len(payloads)} {proto} payloads "
+                               f"whose remaining bytes look random "
+                               f"(mean entropy {avg_entropy:.1f} bits/byte). "
+                               "A constant marker among noise is a covert-"
+                               "channel shape; it can also be a session ID."),
+                    "evidence": (f"{fr.ip_src or fr.ip6_src} -> "
+                                 f"{fr.ip_dst or fr.ip6_dst} via {proto}"),
+                    "confidence": "medium", "proto": proto,
+                    "src": fr.ip_src or fr.ip6_src,
+                    "dst": fr.ip_dst or fr.ip6_dst, "when": fr.time,
+                    "decrypted": ""})
+                # A constant identifier can itself be the XOR key.
+                key_candidates.append(
+                    (token, f"constant identifier in {proto} payloads",
+                     proto, fr.ip_src or fr.ip6_src,
+                     fr.ip_dst or fr.ip6_dst, fr.time))
+
+        # Orderable fragments: an index byte (possibly after a
+        # constant identifier prefix) or an "i/n" text marker, where
+        # the indexes actually form a sequence. Random first bytes
+        # do not form one and claim nothing.
+        fragments = {}
+        fragment_frame = {}
+        text_fragments = {}
+        for fr in group:
+            m = re.match(rb"(?:part|frag|chunk)?\s*(\d{1,3})\s*/\s*(\d{1,3})[:\s]",
+                         fr.payload, re.I)
+            if m and int(m.group(1)) <= int(m.group(2)) <= 512:
+                text_fragments.setdefault(int(m.group(1)),
+                                          (fr.payload[m.end():], fr))
+        if len(text_fragments) >= 3:
+            fragments = {i: body for i, (body, _fr) in text_fragments.items()}
+            fragment_frame = {i: fr for i, (_b, fr) in text_fragments.items()}
+        else:
+            for pos in range(0, 9):
+                candidate = {}
+                prefixes = Counter(fr.payload[:pos] for fr in group
+                                   if len(fr.payload) > pos + 8)
+                common_prefix = prefixes.most_common(1)[0][0] if prefixes else b""
+                for fr in group:
+                    data = fr.payload
+                    if len(data) <= pos + 8:
+                        continue
+                    # An index after a prefix only counts when that
+                    # prefix is the constant identifier, not noise.
+                    if pos and data[:pos] != common_prefix:
+                        continue
+                    index = data[pos]
+                    if index > 128 or index in candidate:
+                        continue
+                    if _entropy(data[pos + 1:pos + 65]) < 3.5:
+                        continue
+                    candidate[index] = (data[pos + 1:], fr)
+                if len(candidate) < 3:
+                    continue
+                # Noise packets in the same group are not fragments:
+                # keep the length cluster the chunks share.
+                best_cluster = candidate
+                for center in {len(b) for b, _f in candidate.values()}:
+                    clustered = {i: v for i, v in candidate.items()
+                                 if abs(len(v[0]) - center) <= 8}
+                    if len(clustered) > len(best_cluster) or \
+                            len(best_cluster) == len(candidate):
+                        if len(clustered) >= 3:
+                            best_cluster = clustered
+                # A short final fragment belongs to the sequence too.
+                if best_cluster is not candidate and best_cluster:
+                    nxt = max(best_cluster) + 1
+                    if nxt in candidate:
+                        best_cluster = dict(best_cluster)
+                        best_cluster[nxt] = candidate[nxt]
+                candidate = best_cluster
+                indexes = sorted(candidate)
+                base = indexes[0]
+                if base not in (0, 1):
+                    continue
+                expected = set(range(base, base + len(indexes)))
+                if set(indexes) != expected:
+                    continue
+                lengths = [len(body) for body, _fr in candidate.values()]
+                if max(lengths) > min(lengths) * 3 + 16:
+                    continue
+                fragments = {i: body for i, (body, _fr) in candidate.items()}
+                fragment_frame = {i: fr for i, (_b, fr) in candidate.items()}
+                break
+        if len(fragments) >= 3:
+            ordered = b"".join(fragments[i] for i in sorted(fragments))
+            fr = fragment_frame[sorted(fragments)[0]]
+            findings.append({
+                "kind": "orderable_fragments",
+                "title": (f"Orderable fragments in {proto}: "
+                          f"{len(fragments)} chunks reassemble in order"),
+                "detail": (f"{len(fragments)} {proto} payloads carry chunk "
+                           f"indexes {sorted(fragments)}; reassembled they "
+                           f"make {len(ordered)} bytes "
+                           f"(entropy {_entropy(ordered[:512]):.1f} bits/byte, "
+                           f"printable {_printable_ratio(ordered):.0%})."),
+                "evidence": (f"{fr.ip_src or fr.ip6_src} -> "
+                             f"{fr.ip_dst or fr.ip6_dst} via {proto}"),
+                "confidence": "medium", "proto": proto,
+                "src": fr.ip_src or fr.ip6_src,
+                "dst": fr.ip_dst or fr.ip6_dst, "when": fr.time,
+                "decrypted": "", "_reassembled": ordered,
+                "_fragment_bodies": [fragments[i] for i in sorted(fragments)]})
+
+    # XOR decryption, only with a key that appears in the capture.
+    decrypted_protos = set()
+    # Candidate ciphertexts: encrypted groups + reassembled fragments.
+    ciphertexts = []
+    for proto, group in encrypted_groups:
+        for fr in group[:50]:
+            ciphertexts.append((proto, fr.payload, fr))
+    for f in findings:
+        if f.get("_reassembled"):
+            ciphertexts.append((f["proto"], f["_reassembled"], None))
+        if f.get("_fragment_bodies"):
+            # Key may restart at every fragment.
+            ciphertexts.append((f["proto"], f["_fragment_bodies"], None))
+    ciphertexts.extend(dns_ciphertexts)
+    seen_keys = set()
+    for key, key_evidence, kproto, ksrc, kdst, kwhen in key_candidates:
+        if key in seen_keys or not key:
+            continue
+        seen_keys.add(key)
+        best = None
+        for proto, data, fr in ciphertexts:
+            if isinstance(data, list):
+                # Full bodies, and bodies trimmed to a shared prefix
+                # length (noise/padding tails after each chunk).
+                variants = [b"".join(_xor(body, key) for body in data)]
+                max_len = max(len(body) for body in data)
+                for cut in range(8, max_len):
+                    variants.append(b"".join(
+                        _xor(body[:cut], key) for body in data))
+                for plain in variants:
+                    # Tie-break towards the longer readable text.
+                    score = _plaintext_score(plain) + min(len(plain), 500) / 10000
+                    if best is None or score > best[0]:
+                        best = (score, proto, plain, fr)
+                continue
+            if len(data) < 8:
+                continue
+            # The ciphertext may sit after an identifier/index prefix:
+            # try key alignments at plausible starting offsets.
+            for offset in range(0, min(64, len(data) - 8) + 1):
+                plain = _xor(data[offset:offset + 2048], key)
+                score = _plaintext_score(plain)
+                if best is None or score > best[0]:
+                    best = (score, proto, plain, fr)
+                if score >= 1.4:
+                    break
+        if best and best[0] >= 1.0 and _printable_ratio(best[2]) >= 0.85:
+            score, proto, plain, fr = best
+            text = plain.decode("utf-8", "replace").strip()
+            src = (fr.ip_src or fr.ip6_src) if fr else ksrc
+            dst = (fr.ip_dst or fr.ip6_dst) if fr else kdst
+            when = fr.time if fr else kwhen
+            decrypted_protos.add(proto)
+            findings.append({
+                "kind": "xor_decrypted",
+                "title": f"XOR-decrypted covert payload in {proto}: {text[:80]}",
+                "detail": (f"XOR with the key found in the capture "
+                           f"({key_evidence}) turns {proto} payload bytes "
+                           f"into readable text: \"{text[:300]}\". "
+                           "Decryption is shown because the key is in the "
+                           "capture itself, not guessed."),
+                "evidence": (f"key: {key_evidence}; ciphertext {src} -> "
+                             f"{dst} via {proto}"),
+                "confidence": "high" if score >= 1.3 else "medium",
+                "proto": proto, "src": src, "dst": dst, "when": when,
+                "decrypted": text})
+
+    # Encrypted-looking groups with no key in the capture: counted,
+    # named, never invented.
+    for proto, group in encrypted_groups:
+        if proto in decrypted_protos:
+            continue
+        fr = group[0]
+        findings.append({
+            "kind": "encrypted_no_key",
+            "title": f"Encrypted-looking {proto} payloads, no key in capture",
+            "detail": (f"{len(group)} sampled {proto} payloads look "
+                       "encrypted/random and no XOR key for them appears "
+                       "in the capture. Counted as encrypted without a "
+                       "key; content is not invented."),
+            "evidence": (f"{fr.ip_src or fr.ip6_src} -> "
+                         f"{fr.ip_dst or fr.ip6_dst} via {proto}"),
+            "confidence": "low", "proto": proto,
+            "src": fr.ip_src or fr.ip6_src, "dst": fr.ip_dst or fr.ip6_dst,
+            "when": fr.time, "decrypted": ""})
+
+    for f in findings:
+        f.pop("_reassembled", None)
+        f.pop("_fragment_bodies", None)
+    order = {"xor_decrypted": 0, "constant_identifier": 1,
+             "covert_dns_distributed": 2, "orderable_fragments": 3,
+             "rare_option": 4, "encrypted_no_key": 5}
+    findings.sort(key=lambda f: (order.get(f["kind"], 9), f["when"]))
+    return findings

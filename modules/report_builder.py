@@ -177,3 +177,24 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
         path = f"{base_name}.json"
         export_json(findings_to_export, capture_info, path)
         print(f"[+] JSON report generated: {path}")
+
+    # The giant: 100% of the data, repeats included, by default.
+    if config.get("full_report", True):
+        from modules.full_report import build_full_markdown, full_report_path
+        from modules import raw_findings
+        raw = config.get("findings_raw") or raw_findings() or findings
+        packets = None
+        shared = config.get("shared_capture")
+        if shared is not None:
+            packets = shared.packets
+        path = full_report_path(config)
+        try:
+            _path, packet_lines = build_full_markdown(
+                path, raw, config, capture_info,
+                files=config.get("extractable_files") or [],
+                packets=packets)
+            config["full_report_path"] = path
+            print(f"[+] Full data Markdown generated (100%, repeats "
+                  f"included, {packet_lines} packet lines): {path}")
+        except Exception as e:
+            print(f"[!] Full data Markdown could not be generated: {e}")

@@ -86,6 +86,11 @@ def run(findings: List[Finding], config: dict, console: Console) -> None:
                 else:
                     console.print(f"    [bold color(81)]* {f.mitre_name}[/]: {f.interpretation}")
                 console.print()
+        if any(f.count > 10 for f in explanations):
+            console.print("  [dim]Repeated findings were aggregated above "
+                          "the threshold of 10; there is more in the "
+                          "full-data Markdown (100%, repeats included).[/]")
+            console.print()
     else:
         console.print("  [dim]No findings with patterns mappable to MITRE in this capture.[/]")
         console.print()

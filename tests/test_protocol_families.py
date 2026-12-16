@@ -59,7 +59,8 @@ CASES = [
     (dict(proto=89, payload=bytes([2, 1]) + b"\x00" * 2 + bytes([10, 0, 0, 1, 0, 0, 0, 0]) + b"\x00" * 12), "OSPF", "Hello router 10.0.0.1"),
     (dict(proto=112, payload=bytes([0x21, 5, 100, 1]) + b"\x00" * 4), "VRRP", "VRID 5 priority 100"),
     (dict(udp=5060, payload=b"INVITE sip:bob@example SIP/2.0\r\nFrom: alice\r\n\r\n"), "SIP", "INVITE"),
-    (dict(udp=9999, payload=bytes([0x80, 0]) + struct.pack(">H", 42) + b"\x00" * 8), "RTP", "payload type 0"),
+    # RTP is not in CASES: shape alone claims nothing; flow evidence
+    # is tested in tests/test_limitations_full.py.
     (dict(udp=3478, payload=struct.pack(">HH", 1, 0) + b"\x21\x12\xa4\x42" + b"\x00" * 12), "STUN/TURN", "Binding Request"),
     (dict(proto=47, payload=struct.pack(">HH", 0, 0x0800) + b"\x45" + b"\x00" * 19), "GRE", "ethertype 0x0800"),
     (dict(udp=4789, payload=b"\x08\x00\x00\x00" + (100).to_bytes(3, "big") + b"\x00\xaa\xbb\xcc\xdd\xee\xff"), "VXLAN", "VNI 100"),
@@ -90,8 +91,7 @@ def test_story_tells_families_and_coverage():
 
 def test_unknown_protocol_is_counted_not_silent():
     text, *_ = analyze_packets([frame(udp=9998, payload=b"\x01\x02\x03\x04" * 4)])
-    # RTP-shaped or untranslated: either way it is named, never dropped.
-    assert "RTP" in text or "PRESENT BUT NOT TRANSLATED" in text
+    assert "PRESENT BUT NOT TRANSLATED" in text
     text2, *_ = analyze_packets([frame(tcp=31337, payload=b"\x01\x02\x03\x04" * 4)])
     assert "PRESENT BUT NOT TRANSLATED" in text2
 
