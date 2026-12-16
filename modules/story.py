@@ -1,0 +1,1292 @@
+"""
+modules/story.py — Human story engine (no tshark required).
+
+Reads a capture with Scapy and translates cleartext protocols into a
+deterministic narrative: which device, supposedly named X, did Y,
+with evidence and honest confidence. The pcap can lie; this module
+only states what the capture shows and labels what it cannot prove.
+"""
+
+import base64
+import binascii
+import os
+import re
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+
+from modules import Finding, Confidence
+
+MODULE_ID = "story"
+MODULE_NAME = "Story"
+
+CLEARTEXT_PORTS = {21: "FTP", 23: "Telnet", 25: "SMTP", 80: "HTTP",
+                   110: "POP3", 143: "IMAP", 9100: "Printing"}
+PRINTER_HINTS = ("impresora", "printer", "hp-", "epson", "canon", "brother")
+RASPBERRY_OUIS = ("b8:27:eb", "dc:a6:32", "e4:5f:01", "28:cd:c1", "d8:3a:dd")
+
+
+def _ts(epoch):
+    try:
+        return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%H:%M:%S UTC")
+    except Exception:
+        return "?"
+
+
+def _decode(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace")
+
+
+def _clean(text: str) -> str:
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    return "".join(ch if ch in "\n\r\t" or 32 <= ord(ch) < 127 or ord(ch) > 160 else "."
+                   for ch in text)
+
+
+class Device:
+    def __init__(self, mac):
+        self.mac = mac.lower()
+        self.ips = Counter()
+        self.names = {}          # name -> evidence source
+        self.vendor_class = ""
+        self.first_seen = None
+        self.last_seen = None
+        self.actions = []        # (time, text, confidence)
+        self.contradictions = []
+        self.syn_events = []
+        self.syn_targets = Counter()
+        self.syn_ports = Counter()
+        self.dns_queries = []
+        self.arp_claims = Counter()   # ip claimed with this mac in ARP replies
+        self.icmp_targets = Counter()
+        self.snmp_targets = Counter()
+
+    @property
+    def ip(self):
+        return self.ips.most_common(1)[0][0] if self.ips else "?"
+
+    @property
+    def name(self):
+        return next(iter(self.names), "")
+
+    def label(self):
+        if self.name:
+            return f"{self.ip} (supposed {self.name}, MAC {self.mac})"
+        return f"{self.ip} (MAC {self.mac})"
+
+    def add_action(self, when, text, confidence=Confidence.HIGH):
+        entry = (when, text, confidence)
+        if entry not in self.actions:
+            self.actions.append(entry)
+
+
+def _dhcp_options(pkt, DHCP):
+    opts = {}
+    for opt in pkt[DHCP].options:
+        if isinstance(opt, tuple) and len(opt) >= 2:
+            opts[opt[0]] = opt[1]
+    return opts
+
+
+def _parse_mail_stream(client_text):
+    """Extract envelope + headers + body from an SMTP client transcript."""
+    mail = {"from": "", "to": [], "subject": "", "body": "", "ehlo": ""}
+    m = re.search(r"EHLO\s+(\S+)", client_text, re.I)
+    if m:
+        mail["ehlo"] = m.group(1)
+    m = re.search(r"MAIL FROM:\s*<([^>]*)>", client_text, re.I)
+    if m:
+        mail["from"] = m.group(1)
+    mail["to"] = re.findall(r"RCPT TO:\s*<([^>]*)>", client_text, re.I)
+    data = re.search(r"\r?\nDATA\r?\n(.*?)(?:\r?\n\.\r?\n|\Z)", client_text, re.S | re.I)
+    payload = data.group(1) if data else client_text
+    head, _, body = payload.partition("\r\n\r\n")
+    if not body:
+        head, _, body = payload.partition("\n\n")
+    for line in head.splitlines():
+        if line.lower().startswith("subject:"):
+            mail["subject"] = line.split(":", 1)[1].strip()
+        elif line.lower().startswith("from:") and not mail["from"]:
+            mail["from"] = line.split(":", 1)[1].strip()
+        elif line.lower().startswith("to:") and not mail["to"]:
+            mail["to"] = [line.split(":", 1)[1].strip()]
+    mail["body"] = body.strip().strip(".").strip()
+    return mail
+
+
+def _parse_rfc822(text):
+    """Headers + body from a POP3/IMAP/SMTP message transcript."""
+    mail = {"from": "", "to": [], "subject": "", "body": ""}
+    head, _, body = text.partition("\r\n\r\n")
+    if not body:
+        head, _, body = text.partition("\n\n")
+    for line in head.splitlines():
+        low = line.lower()
+        if low.startswith("subject:"):
+            mail["subject"] = line.split(":", 1)[1].strip()
+        elif low.startswith("from:"):
+            mail["from"] = line.split(":", 1)[1].strip()
+        elif low.startswith("to:"):
+            mail["to"] = [line.split(":", 1)[1].strip()]
+    # Strip protocol framing lines from the body.
+    body_lines = [ln for ln in body.splitlines()
+                  if not ln.startswith(("+OK", "* ", ")")) and ln.strip() != "."]
+    mail["body"] = "\n".join(body_lines).strip()
+    return mail
+
+
+def _decode_dns_payload(labels):
+    """Try hex then base64 decoding of concatenated DNS labels."""
+    joined = "".join(labels)
+    if len(joined) >= 16 and re.fullmatch(r"[0-9a-fA-F]+", joined) and len(joined) % 2 == 0:
+        try:
+            text = bytes.fromhex(joined).decode("utf-8")
+            if sum(ch.isprintable() or ch in "\n\r\t" for ch in text) >= len(text) * 0.9:
+                return "hexadecimal", text
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if len(joined) >= 24 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", joined):
+        try:
+            padded = joined + "=" * (-len(joined) % 4)
+            text = base64.b64decode(padded, validate=False).decode("utf-8")
+            if sum(ch.isprintable() or ch in "\n\r\t" for ch in text) >= len(text) * 0.9:
+                return "base64", text
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            pass
+    return "", ""
+
+
+def analyze(pcap_path):
+    """Returns (story_text, findings, devices, mails). Raises on unreadable capture."""
+    from modules.capture import read_once
+    return analyze_packets(read_once(pcap_path).packets)
+
+
+def analyze_packets(packets):
+    """Story over an already-read packet list (shared single read)."""
+    result = analyze_packets_detailed(packets)
+    return (result["story_text"], result["findings"],
+            result["devices"], result["mails"])
+
+
+def analyze_packets_detailed(packets):
+    """Story plus the untrimmed full text for the giant Markdown.
+
+    The normal story aggregates above the threshold of 10 and says
+    "there is more" wherever it trims; full_text keeps every device,
+    action, anomaly and untranslated kind, repeats included at the
+    packet level in the full-data Markdown.
+    """
+    from modules.frames import iter_frames
+
+    packets = list(packets)
+    if not packets:
+        raise ValueError("capture contains no packets")
+
+    devices = {}
+
+    def device(mac):
+        mac = (mac or "").lower()
+        if mac not in devices:
+            devices[mac] = Device(mac)
+        return devices[mac]
+
+    # TCP cleartext streams keyed by endpoints, attributed later by client MAC
+    streams = defaultdict(list)
+    dns_by_device = defaultdict(list)
+    arp_owners = defaultdict(Counter)
+    seen_telnet = set()
+    http_requests = []
+    tls_events = defaultdict(list)   # (src_mac, src, dst) -> [times]
+    smtp_noise = Counter()           # mac -> empty SMTP sessions
+    http_post = defaultdict(lambda: {"count":0,"bytes":0,"first":None,"mac":"","src":"","dst":"","host":"","path":""})
+    http_creds = {}
+    dns_questions = {}       # (client, server, id, qname) -> time
+    dns_answers = defaultdict(list)  # key -> [(time, mac, server, answers, ttl)]
+    dhcp_servers = defaultdict(dict)  # xid -> {mac: (ip, time, msg_type)}
+    # What the engine does not translate is counted, never silently dropped.
+    untranslated = Counter()
+    proto_events = []  # (when, mac, src, dst, proto, status, detail, client)
+    coverage = {}      # proto -> [packets, status, examples, devices]
+    # Anomalous-text hunt: readable text where it does not belong
+    # (rare/unknown protocol, isolated packet, flag-shaped token).
+    anomaly_candidates = []
+    proto_counts = Counter()
+    rtp_candidates = {}   # flow key -> [packet dicts], shape only so far
+    sdp_announced = set()  # (ip, port) announced in SIP/SDP bodies
+    _flag_re = re.compile(rb"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]{3,120}\}")
+    _keyword_re = re.compile(rb"(?i)flag|secret|hidden|credential|private[_ ]key")
+    _text_re = re.compile(rb"[ -~]{24,}")
+
+    all_frames = []
+    for fr in iter_frames(packets):
+        all_frames.append(fr)
+        when = fr.time
+        src_mac = fr.eth_src
+        if fr.ip_src and src_mac and src_mac != "ff:ff:ff:ff:ff:ff":
+            dev = device(src_mac)
+            dev.ips[fr.ip_src] += 1
+            dev.first_seen = when if dev.first_seen is None else min(dev.first_seen, when)
+            dev.last_seen = when if dev.last_seen is None else max(dev.last_seen, when)
+        elif fr.ip6_src and src_mac and src_mac != "ff:ff:ff:ff:ff:ff":
+            dev = device(src_mac)
+            dev.ips[fr.ip6_src] += 1
+            dev.first_seen = when if dev.first_seen is None else min(dev.first_seen, when)
+            dev.last_seen = when if dev.last_seen is None else max(dev.last_seen, when)
+        elif fr.eth_type not in (0x0800, 0x0806) and fr.eth_type:
+            untranslated[f"ethertype 0x{fr.eth_type:04x}"] += 1
+
+        if fr.dhcp_opts is not None and src_mac:
+            dev = device(src_mac)
+            opts = fr.dhcp_opts
+            hostname = opts.get("hostname")
+            if hostname:
+                name = _decode(hostname) if isinstance(hostname, bytes) else str(hostname)
+                dev.names.setdefault(name, "DHCP hostname")
+            vc = opts.get("vendor_class_id")
+            if vc:
+                dev.vendor_class = _decode(vc) if isinstance(vc, bytes) else str(vc)
+            if opts.get("message-type") in (2, 5):
+                dhcp_servers[fr.dhcp_xid][src_mac] = (
+                    fr.ip_src or "?", when, opts.get("message-type"))
+            if opts.get("message-type") == 3 and not any("DHCP" in a[1] for a in dev.actions):
+                dev.add_action(when, "requests/obtains an address via DHCP"
+                               + (f" announcing itself as {dev.name}" if dev.name else ""))
+
+        if fr.arp_op in (1, 2):  # request or reply: sender claim
+            dev = device(fr.arp_hwsrc)
+            dev.arp_claims[fr.arp_psrc] += 1
+            arp_owners[fr.arp_psrc][fr.arp_hwsrc.lower()] += 1
+
+        if fr.ip_src and fr.tcp_sport >= 0:
+            if fr.tcp_flags & 0x02 and not (fr.tcp_flags & 0x10) and src_mac:
+                dev = device(src_mac)
+                dev.syn_events.append((when, fr.ip_dst, fr.tcp_dport))
+                dev.syn_targets[fr.ip_dst] += 1
+                dev.syn_ports[fr.tcp_dport] += 1
+            if fr.payload_len and fr.tcp_dport == 443 and src_mac:
+                tls_events[(src_mac, fr.ip_src, fr.ip_dst)].append(when)
+            if fr.payload and (fr.tcp_sport in CLEARTEXT_PORTS
+                               or fr.tcp_dport in CLEARTEXT_PORTS):
+                key = tuple(sorted([(fr.ip_src, fr.tcp_sport),
+                                    (fr.ip_dst, fr.tcp_dport)]))
+                streams[key].append({
+                    "time": when, "src": fr.ip_src, "sport": fr.tcp_sport,
+                    "dst": fr.ip_dst, "dport": fr.tcp_dport,
+                    "mac": src_mac, "data": fr.payload,
+                })
+
+        if fr.ip_src and fr.udp_sport >= 0:
+            if fr.udp_dport == 53 and fr.dns_qname and src_mac:
+                dns_by_device[src_mac].append((when, fr.dns_qname, fr.ip_dst))
+                dns_questions[(fr.ip_src, fr.ip_dst, fr.dns_id,
+                               fr.dns_qname.lower())] = when
+            if fr.udp_sport == 53 and fr.dns_qr == 1 and fr.dns_qname and src_mac:
+                key = (fr.ip_dst, fr.ip_src, fr.dns_id, fr.dns_qname.lower())
+                dns_answers[key].append((when, src_mac, fr.ip_src,
+                                         fr.dns_answers, fr.ip_ttl))
+            if fr.udp_dport == 161 and src_mac:
+                device(src_mac).snmp_targets[fr.ip_dst] += 1
+            if fr.udp_dport in (5353, 5355, 137) and fr.dns_qname and src_mac:
+                qname = fr.dns_qname
+                if qname and not qname.startswith("_"):
+                    device(src_mac).names.setdefault(qname, f"UDP port {fr.udp_dport}")
+
+        if fr.ip_src and fr.icmp_type == 8 and src_mac:
+            device(src_mac).icmp_targets[fr.ip_dst] += 1
+
+        if fr.tcp_sport >= 0:
+            proto_key = f"TCP/{min(fr.tcp_sport, fr.tcp_dport)}"
+        elif fr.udp_sport >= 0:
+            proto_key = f"UDP/{min(fr.udp_sport, fr.udp_dport)}"
+        elif fr.ip6_src:
+            proto_key = f"IPv6 next-header {fr.ip6_next}"
+        elif fr.ip_src:
+            proto_key = f"IP protocol {fr.ip_proto}"
+        else:
+            proto_key = f"ethertype 0x{fr.eth_type:04x}"
+        proto_counts[proto_key] += 1
+        if fr.payload and len(fr.payload) >= 8:
+            hit = _flag_re.search(fr.payload)
+            cleartext = proto_key in ("TCP/80", "TCP/25", "TCP/21", "TCP/23",
+                                      "TCP/110", "TCP/143", "TCP/443")
+            printable = sum(1 for b in fr.payload[:512]
+                            if 32 <= b < 127 or b in (9, 10, 13)) / max(1, min(len(fr.payload), 512))
+            bulk_binary = len(fr.payload) > 512 and printable < 0.85
+            keyword = None if hit or cleartext or bulk_binary else _keyword_re.search(fr.payload)
+            if hit or keyword:
+                start = max(0, (hit or keyword).start() - 24)
+                snippet = _clean(_decode(fr.payload[start:start + 160]))
+                anomaly_candidates.append(
+                    (when, proto_key, src_mac, fr.ip_src or fr.ip6_src,
+                     fr.ip_dst or fr.ip6_dst, snippet.strip(),
+                     "flag-shaped token" if hit else "sensitive keyword"))
+            elif proto_key not in ("TCP/80", "TCP/25", "TCP/21", "TCP/23",
+                                   "TCP/110", "TCP/143", "TCP/443"):
+                text_hit = _text_re.search(fr.payload)
+                if text_hit and b" " in text_hit.group(0):
+                    anomaly_candidates.append(
+                        (when, proto_key, src_mac, fr.ip_src or fr.ip6_src,
+                         fr.ip_dst or fr.ip6_dst,
+                         _clean(_decode(text_hit.group(0)[:160])).strip(),
+                         "readable sentence in a non-cleartext protocol"))
+
+        # SIP/SDP announces where media will flow: that announcement
+        # is evidence a later UDP flow really is RTP.
+        if fr.payload and (fr.udp_dport == 5060 or fr.udp_sport == 5060
+                           or fr.tcp_dport == 5060 or fr.tcp_sport == 5060):
+            for m in re.finditer(rb"m=(?:audio|video) (\d+) RTP", fr.payload):
+                sdp_announced.add((fr.ip_src, int(m.group(1))))
+                sdp_announced.add((fr.ip_dst, int(m.group(1))))
+
+        # ── Protocol families: translated, encrypted-counted, named
+        # malformed, or named as not translated. Nothing stays silent. ──
+        from modules.protocol_story import classify as _classify
+        info = _classify(fr)
+        src_ip = fr.ip_src or fr.ip6_src
+        dst_ip = fr.ip_dst or fr.ip6_dst
+        if info and src_ip:
+            display = info["proto"] if info.get("valid", True) \
+                else f"{info['proto']} (malformed)"
+            cov = coverage.setdefault(display, [0, info["status"], set(), set()])
+            cov[0] += 1
+            if info["detail"]:
+                cov[2].add(info["detail"])
+            if src_mac:
+                cov[3].add(src_mac)
+            if fr.payload_len:
+                proto_events.append((when, src_mac, src_ip, dst_ip, display,
+                                     info["status"], info["detail"], info["client"]))
+            inner = info.get("inner")
+            if inner:
+                idisplay = inner["proto"] if inner.get("valid", True) \
+                    else f"{inner['proto']} (malformed)"
+                icov = coverage.setdefault(idisplay,
+                                           [0, inner["status"], set(), set()])
+                icov[0] += 1
+                if inner["detail"]:
+                    icov[2].add(inner["detail"])
+                if src_mac:
+                    icov[3].add(src_mac)
+                proto_events.append(
+                    (when, src_mac, inner.get("src") or src_ip,
+                     inner.get("dst") or dst_ip, idisplay, inner["status"],
+                     f"inside {info['proto']} tunnel: {inner['detail']}",
+                     inner.get("client", True)))
+        elif src_ip and fr.udp_sport >= 0 and fr.payload and \
+                len(fr.payload) >= 12 and fr.payload[0] >> 6 == 2:
+            # RTP/RTCP-shaped dynamic UDP: shape alone claims nothing.
+            # Hold it for flow confirmation after the pass.
+            import struct as _struct
+            seq, stamp, ssrc = _struct.unpack_from(">HII", fr.payload, 2)
+            key = (src_ip, dst_ip, fr.udp_sport, fr.udp_dport, ssrc)
+            rtp_candidates.setdefault(key, []).append(
+                {"when": when, "mac": src_mac, "seq": seq, "stamp": stamp,
+                 "pt": fr.payload[1] & 0x7F, "marker": bool(fr.payload[1] & 0x80),
+                 "byte1": fr.payload[1],
+                 "length_field": _struct.unpack_from(">H", fr.payload, 2)[0],
+                 "payload_len": len(fr.payload)})
+        elif src_ip and (fr.tcp_sport >= 0 or fr.udp_sport >= 0) and fr.payload_len:
+            sport = fr.tcp_sport if fr.tcp_sport >= 0 else fr.udp_sport
+            dport = fr.tcp_dport if fr.tcp_sport >= 0 else fr.udp_dport
+            kind = "TCP" if fr.tcp_sport >= 0 else "UDP"
+            low = min(sport, dport)
+            label = f"{kind} port {low}" if low <= 1024 else f"{kind} ephemeral ports"
+            untranslated[label] += 1
+        elif src_ip and fr.ip_proto >= 0 and fr.tcp_sport < 0 and fr.udp_sport < 0 \
+                and fr.icmp_type < 0:
+            untranslated[f"IP protocol {fr.ip_proto}"] += 1
+
+    # ── RTP/RTCP: claimed only with flow evidence ──
+    # Confirmed RTP: >=3 packets, one SSRC, one payload type, sequence
+    # numbers advancing by one, timestamps advancing; or a flow to a
+    # port SIP/SDP announced for media. Confirmed RTCP: version 2,
+    # packet type 200-204 and a length field matching the datagram
+    # exactly. Anything else stays counted as untranslated, named as
+    # RTP-shaped but unconfirmed, never upgraded by shape alone.
+    for (src_ip, dst_ip, sport, dport, ssrc), pkts in rtp_candidates.items():
+        pkts.sort(key=lambda x: x["when"])
+        first = pkts[0]
+        is_rtcp = (200 <= first["byte1"] <= 204
+                   and 4 * (first["length_field"] + 1) == first["payload_len"])
+        seq_steps = sum(1 for a, b in zip(pkts, pkts[1:])
+                        if (b["seq"] - a["seq"]) % 65536 == 1)
+        stamp_steps = sum(1 for a, b in zip(pkts, pkts[1:])
+                          if 0 < (b["stamp"] - a["stamp"]) % (1 << 32) < (1 << 31))
+        same_pt = len({x["pt"] for x in pkts}) == 1
+        announced = (dst_ip, dport) in sdp_announced or \
+            (src_ip, sport) in sdp_announced
+        confirmed_rtp = (not is_rtcp and same_pt and
+                         ((len(pkts) >= 3 and seq_steps >= 2 and stamp_steps >= 1)
+                          or (announced and len(pkts) >= 1)))
+        if is_rtcp or confirmed_rtp:
+            proto = "RTCP" if is_rtcp else "RTP"
+            detail = (f"report type {first['byte1']}, length field matches "
+                      "the datagram" if is_rtcp else
+                      f"media payload type {first['pt']}, SSRC {ssrc:#x}, "
+                      f"{len(pkts)} packets with advancing sequence/timestamps"
+                      + (" to an SDP-announced media port" if announced else "")
+                      + "; media counted, not decoded")
+            cov = coverage.setdefault(proto, [0, "counted", set(), set()])
+            cov[0] += len(pkts)
+            cov[2].add(detail)
+            if first["mac"]:
+                cov[3].add(first["mac"])
+            proto_events.append((first["when"], first["mac"], src_ip, dst_ip,
+                                 proto, "counted",
+                                 detail + f" (x{len(pkts)})", True))
+        else:
+            untranslated["UDP ephemeral ports (RTP-shaped, unconfirmed)"] += len(pkts)
+
+    findings = []
+    mails = []
+
+    # ── Cleartext streams: mail, FTP, Telnet, HTTP, POP3/IMAP ──
+    for key, segments in sorted(streams.items(), key=lambda kv: kv[1][0]["time"]):
+        ports = {key[0][1], key[1][1]}
+        service_port = next((p for p in ports if p in CLEARTEXT_PORTS), None)
+        if service_port is None:
+            continue
+        proto = CLEARTEXT_PORTS[service_port]
+        client_segments = [s for s in segments if s["dport"] == service_port]
+        server_segments = [s for s in segments if s["sport"] == service_port]
+        if not client_segments:
+            continue
+        client_mac = Counter(s["mac"] for s in client_segments).most_common(1)[0][0]
+        client_ip = Counter(s["src"] for s in client_segments).most_common(1)[0][0]
+        server_ip = client_segments[0]["dst"]
+        dev = device(client_mac)
+        when = segments[0]["time"]
+        client_text = _clean(_decode(b"".join(s["data"] for s in client_segments)))
+        server_text = _clean(_decode(b"".join(s["data"] for s in server_segments)))
+
+        if proto == "SMTP":
+            mail = _parse_mail_stream(client_text)
+            mail.update({"time": when, "client_ip": client_ip, "client_mac": client_mac,
+                         "server_ip": server_ip})
+            if mail["ehlo"] and not dev.name:
+                dev.names.setdefault(mail["ehlo"], "SMTP EHLO")
+            if mail["from"] or mail["to"] or mail["subject"] or mail["body"]:
+                mail["proto"] = "SMTP"
+                mails.append(mail)
+                dev.add_action(when, f"sends an SMTP email to {server_ip}: "
+                               f"from {mail['from'] or '?'} to {', '.join(mail['to']) or '?'}, "
+                               f"subject \"{mail['subject']}\"")
+            else:
+                smtp_noise[client_mac] += 1
+        elif proto == "FTP":
+            users = re.findall(r"(?m)^USER[ \t]+(\S+)", client_text)
+            passwords = re.findall(r"(?m)^PASS[ \t]+(\S+)", client_text)
+            empty_pass = bool(re.search(r"(?m)^PASS[ \t]*\r?$", client_text))
+            retrs = re.findall(r"(?m)^RETR[ \t]+(\S+)", client_text)
+            stors = re.findall(r"(?m)^STOR[ \t]+(\S+)", client_text)
+            failures = server_text.count("530")
+            success = "230" in server_text
+            desc = f"FTP to {server_ip}"
+            if users:
+                desc += f" with user {users[-1]}"
+            if passwords:
+                desc += f" and cleartext password {passwords[-1]}"
+            elif empty_pass:
+                desc += " and an empty password (PASS with no argument)"
+            if failures:
+                desc += f"; {failures} failed login(s) (530)"
+            if success:
+                desc += "; session established (230)"
+            for f in retrs:
+                desc += f"; downloads {f}"
+            for f in stors:
+                desc += f"; uploads {f}"
+            dev.add_action(when, desc)
+            if failures and success:
+                dev.add_action(when, "FTP failures followed by success do not, on their own, "
+                               "prove an attack: they fit a mistyped password",
+                               Confidence.MEDIUM)
+        elif proto == "Telnet":
+            typed = re.sub(r"\s+", " ", client_text).strip()
+            # keystroke-per-packet sessions: rebuild lines
+            lines = [ln.strip() for ln in client_text.replace("\r", "\n").split("\n") if ln.strip()]
+            commands = [ln for ln in lines if len(ln) > 3]
+            desc = f"cleartext Telnet to {server_ip}"
+            if lines:
+                desc += f"; types: {' | '.join(lines[:6])}"
+            sig = (client_mac, server_ip, tuple(lines))
+            if sig in seen_telnet:
+                continue
+            seen_telnet.add(sig)
+            dev.add_action(when, desc)
+            if commands:
+                findings.append(Finding(
+                    title=f"Cleartext Telnet: {dev.label()} -> {server_ip}",
+                    description="Unencrypted Telnet session with visible credentials and commands. "
+                                f"Typed: {' | '.join(lines[:6])}",
+                    severity="high", confidence=Confidence.HIGH, module=MODULE_ID,
+                    evidence=f"{_ts(when)} {client_ip} (MAC {client_mac}) -> {server_ip}:23",
+                    pattern="cleartext_telnet", timestamp=_ts(when)))
+        elif proto == "HTTP":
+            for m in re.finditer(r"(GET|POST|PUT|DELETE|HEAD)\s+(\S+)\s+HTTP/[\d.]+"
+                                 r"(?:.*?Host:\s*(\S+))?", client_text, re.S):
+                http_requests.append((when, client_mac, client_ip, server_ip,
+                                      m.group(1), m.group(2), m.group(3) or ""))
+                if m.group(1) == "POST":
+                    agg = http_post[(client_mac, client_ip, server_ip, m.group(2))]
+                    agg["count"] += 1
+                    cl = re.search(r"Content-Length:\s*(\d+)", client_text[m.start():m.start()+500], re.I)
+                    agg["bytes"] += int(cl.group(1)) if cl else 0
+                    agg["first"] = when if agg["first"] is None else min(agg["first"], when)
+                    agg.update(mac=client_mac, src=client_ip, dst=server_ip,
+                               host=m.group(3) or "", path=m.group(2))
+                    body = client_text[m.start():]
+                    user = re.search(r"(?:username|user|usuario)=([^&\s]+)", body, re.I)
+                    pwd = re.search(r"(?:password|passwd|pwd|clave)=([^&\s]+)", body, re.I)
+                    if user and pwd:
+                        http_creds[(client_mac, client_ip, server_ip, m.group(2))] = (when, user.group(1))
+        elif proto in ("POP3", "IMAP"):
+            users = re.findall(r"(?:USER|LOGIN)\s+(\S+)", client_text, re.I)
+            desc = f"cleartext {proto} to {server_ip}"
+            if users:
+                desc += f" with user {users[-1]}"
+            mail = _parse_rfc822(server_text)
+            if mail["subject"] or mail["from"] or len(mail["body"]) > 20:
+                mail.update({"time": when, "client_ip": client_ip,
+                             "client_mac": client_mac, "server_ip": server_ip,
+                             "proto": proto})
+                mails.append(mail)
+                desc += (f"; reads an email from {mail['from'] or '?'} "
+                         f"subject \"{mail['subject'] or '(no subject)'}\" with cleartext body")
+            dev.add_action(when, desc)
+
+    # HTTP readable summary per device (dedupe identical requests)
+    seen_http = Counter()
+    first_http = {}
+    for when, mac, cip, sip, method, path, host in http_requests:
+        sig = (mac, method, path, host, sip)
+        seen_http[sig] += 1
+        first_http.setdefault(sig, when)
+    if len(seen_http) > 25:
+        # Large real captures: one line per host/method, not per image.
+        by_host = {}
+        for (mac, method, path, host, sip), count in seen_http.items():
+            key = (mac, method, host or sip, sip)
+            agg = by_host.setdefault(key, {"count": 0, "paths": 0,
+                                           "first": first_http[(mac, method, path, host, sip)]})
+            agg["count"] += count; agg["paths"] += 1
+            agg["first"] = min(agg["first"], first_http[(mac, method, path, host, sip)])
+        for (mac, method, host, sip), agg in by_host.items():
+            device(mac).add_action(agg["first"],
+                f"HTTP {method} to {host} ({sip}): {agg['count']} requests "
+                f"to {agg['paths']} distinct paths, summarised; there is "
+                "more in the full-data Markdown")
+    else:
+        for (mac, method, path, host, sip), count in seen_http.items():
+            suffix = f" (x{count}, summarised; there is more in the full-data Markdown)" if count > 1 else ""
+            device(mac).add_action(first_http[(mac, method, path, host, sip)],
+                                   f"HTTP {method} {host}{path} to {sip}{suffix}")
+
+    for (mac, cip, sip, path), (when, user) in http_creds.items():
+        dev = device(mac)
+        dev.add_action(when, f"sends cleartext credentials via HTTP POST {path} to {sip} "
+                       f"with user {user} and password visible in the capture")
+        findings.append(Finding(
+            title=f"Cleartext HTTP credentials: {cip} (MAC {mac}) -> {sip}",
+            description=f"Unencrypted POST {path} with user {user} and password in the body. "
+                        "Anyone capturing the traffic reads the credential as-is.",
+            severity="high", confidence=Confidence.HIGH, module=MODULE_ID,
+            evidence=f"{_ts(when)} {cip} -> {sip}:80 POST {path}",
+            pattern="cleartext_http_credentials", timestamp=_ts(when)))
+    for agg in http_post.values():
+        if agg["count"] >= 5 and agg["bytes"] >= 10000:
+            dev = device(agg["mac"])
+            dev.add_action(agg["first"], f"bulk HTTP transfer: {agg['count']} POST "
+                           f"{agg['path']} to {agg['dst']} with {agg['bytes']} bytes of cleartext body")
+            findings.append(Finding(
+                title=f"Bulk cleartext HTTP transfer: {agg['src']} (MAC {agg['mac']}) -> {agg['dst']}",
+                description=f"{agg['count']} POST {agg['path']} with {agg['bytes']} total bytes. "
+                            "Volume and repetition are consistent with data leaving; "
+                            "the content is what matters, not just the size.",
+                severity="medium", confidence=Confidence.MEDIUM, module=MODULE_ID,
+                evidence=f"{agg['src']} -> {agg['dst']}:80 {agg['path']} x{agg['count']}",
+                pattern="http_bulk_transfer", timestamp=_ts(agg["first"])))
+    for (mac, src, dst), times in tls_events.items():
+        if len(times) < 8:
+            continue
+        times = sorted(times)
+        intervals = [b - a for a, b in zip(times, times[1:]) if b - a > 0.5]
+        if len(intervals) < 7:
+            continue
+        med = sorted(intervals)[len(intervals)//2]
+        regular = [i for i in intervals if abs(i - med) <= max(0.25, med * 0.05)]
+        if med >= 2 and len(regular) >= 7 and len(regular) / len(intervals) >= 0.85:
+            dev = device(mac)
+            dev.add_action(times[0], f"periodic beaconing: {len(times)} opaque records "
+                           f"to {dst}:443 every ~{med:.0f} s; the content cannot be read, "
+                           "the regularity can", Confidence.MEDIUM)
+            findings.append(Finding(
+                title=f"Periodic beaconing: {src} (MAC {mac}) -> {dst}",
+                description=f"{len(times)} sends to {dst}:443 with median interval {med:.1f} s "
+                            f"({len(regular)}/{len(intervals)} regular intervals). "
+                            "Beacon pattern; without decrypting, C2 is not claimed.",
+                severity="medium", confidence=Confidence.MEDIUM, module=MODULE_ID,
+                evidence=f"{src} -> {dst}:443, median {med:.1f} s",
+                pattern="periodic_beacon", timestamp=_ts(times[0])))
+    for claimed_ip, owners in arp_owners.items():
+        if len(owners) >= 3:
+            macs = ", ".join(sorted(owners)[:6])
+            findings.append(Finding(
+                title=f"ARP conflict: {claimed_ip} announced by {len(owners)} MAC addresses",
+                description=f"The same IP {claimed_ip} is announced by {len(owners)} distinct MAC "
+                            "addresses in ARP. Conflict or spoofing: one IP cannot "
+                            "belong to that many devices at once.",
+                severity="high", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"arp.src.proto_ipv4 == {claimed_ip}; MAC: {macs}",
+                pattern="arp_conflict"))
+    for mac, count in smtp_noise.items():
+        if count:
+            device(mac).add_action(device(mac).first_seen or 0,
+                f"{count} SMTP session(s) with no readable email (greeting/noise only), summarised; there is more in the full-data Markdown",
+                Confidence.MEDIUM)
+
+    # ── DNS: normal names, typos, exfiltration ──
+    for mac, queries in dns_by_device.items():
+        # Normal DNS is story too: aggregated, never silence.
+        servers = Counter(server for _w, _q, server in queries)
+        names = Counter(q.rstrip(".") for _w, q, _s in queries)
+        top = ", ".join(f"{n} x{c}" for n, c in names.most_common(5))
+        srv = ", ".join(f"{ip} x{c}" for ip, c in servers.most_common(3))
+        device(mac).add_action(
+            min(w for w, _q, _s in queries),
+            f"asks DNS ({srv}): {len(queries)} queries, "
+            f"{len(names)} distinct names; most asked: {top}",
+            Confidence.HIGH)
+        dev = device(mac)
+        by_domain = defaultdict(list)
+        for when, qname, server in queries:
+            labels = qname.split(".")
+            if len(labels) >= 3:
+                by_domain[".".join(labels[-2:])].append((when, labels[:-2], qname))
+        for domain, items in by_domain.items():
+            long_labels = [it for it in items if max(len(l) for l in it[1]) >= 16]
+            unique_long = {it[2] for it in long_labels}
+            if len(long_labels) >= 3 and len(unique_long) >= 3:
+                payload_labels = []
+                for when, labels, qname in sorted(items):
+                    for lab in labels:
+                        if len(lab) >= 8:
+                            payload_labels.append(lab)
+                encoding, decoded = _decode_dns_payload(payload_labels)
+                first = min(it[0] for it in long_labels)
+                desc = (f"exfiltrates data over DNS to {domain}: "
+                        f"{len(long_labels)} queries with long encoded subdomains")
+                if decoded:
+                    desc += f"; decoded ({encoding}): \"{decoded.strip()}\""
+                dev.add_action(first, desc)
+                findings.append(Finding(
+                    title=f"DNS exfiltration: {dev.label()} -> {domain}",
+                    description=desc + ". DNS queries carrying an encoded payload in the name; "
+                                "a normal client does not need subdomains like these.",
+                    severity="critical", confidence=Confidence.HIGH, module=MODULE_ID,
+                    evidence=f"{_ts(first)} {len(long_labels)} queries to *.{domain}",
+                    pattern="dns_exfiltration", timestamp=_ts(first)))
+
+    # ── DNS spoofing: contradictory or unsolicited answers ──
+    for (client, server, qid, qname), answers in dns_answers.items():
+        answer_sets = {a[3] for a in answers if a[3]}
+        responder_macs = {a[1] for a in answers}
+        asked = (client, server, qid, qname) in dns_questions
+        if len(answers) >= 2 and len(answer_sets) >= 2:
+            when = answers[0][0]
+            for mac in responder_macs:
+                device(mac).add_action(when,
+                    f"contradictory DNS answers for {qname}: "
+                    f"{len(answers)} answers with {len(answer_sets)} different results "
+                    "to the same query", Confidence.MEDIUM)
+            findings.append(Finding(
+                title=f"Possible DNS spoofing: {qname}",
+                description=f"The same query (id {qid}) from {client} received "
+                            f"{len(answers)} answers with contradictory results: "
+                            + "; ".join(", ".join(s) for s in answer_sets)
+                            + ". One may be legitimate and the other injected; the capture "
+                              "alone does not say which, unless one MAC is not the server's.",
+                severity="high", confidence=Confidence.MEDIUM, module=MODULE_ID,
+                evidence=f"dns.id == {qid}, qname {qname}, responding MACs: "
+                         + ", ".join(sorted(responder_macs)),
+                pattern="dns_spoofing", timestamp=_ts(when),
+                interpretation="DNS spoofing | contradictory answers to the same query | "
+                               "CDN rotating answers, anycast, client retries"))
+        elif not asked and len(answers) >= 3:
+            when = answers[0][0]
+            findings.append(Finding(
+                title=f"Unsolicited DNS answers: {qname}",
+                description=f"{len(answers)} DNS answers for {qname} with no prior query "
+                            "in the capture. Suspicion, not proof: the capture "
+                            "may have started mid-conversation.",
+                severity="medium", confidence=Confidence.LOW, module=MODULE_ID,
+                evidence=f"dns.id == {qid}, {server} -> {client}",
+                pattern="dns_unsolicited", timestamp=_ts(when),
+                interpretation="DNS spoofing | answers with no query | "
+                               "capture started mid-flow, asymmetric traffic"))
+
+    # ── DHCP rogue: several servers answering the same transaction ──
+    for xid, servers in dhcp_servers.items():
+        if len(servers) >= 2:
+            when = min(v[1] for v in servers.values())
+            desc_servers = ", ".join(f"{ip} (MAC {mac})"
+                                     for mac, (ip, _, _) in sorted(servers.items()))
+            for mac in servers:
+                device(mac).add_action(when,
+                    f"answers DHCP for the same transaction as another server "
+                    f"({desc_servers}): possible rogue DHCP or high availability",
+                    Confidence.MEDIUM)
+            findings.append(Finding(
+                title="Possible rogue DHCP: several servers, one transaction",
+                description=f"DHCP transaction {xid:#x} received an offer/ACK from "
+                            f"{len(servers)} servers: {desc_servers}. A rogue can "
+                            "hand out a fake gateway/DNS; two legitimate servers in "
+                            "high availability do the same without being an attack.",
+                severity="high", confidence=Confidence.MEDIUM, module=MODULE_ID,
+                evidence=f"dhcp xid {xid:#x}; servers {desc_servers}",
+                pattern="dhcp_rogue", timestamp=_ts(when),
+                interpretation="Rogue DHCP | several servers for one transaction | "
+                               "legitimate HA, misconfigured relay, home router on the LAN"))
+
+    # ── Per-device behaviour: scans, ARP claims, monitoring ──
+    for dev in devices.values():
+        burst = []
+        events = sorted(dev.syn_events)
+        right = 0
+        for i, (t0, _, _) in enumerate(events):
+            right = max(right, i)
+            while right < len(events) and events[right][0] - t0 <= 120:
+                right += 1
+            window = events[i:right]
+            if len(window) >= 12 and len({(e[1], e[2]) for e in window}) >= 12 \
+                    and len({e[2] for e in window}) >= 8:
+                burst = window
+                break
+            if right - i < 12 and right >= len(events):
+                break
+        if burst:
+            when = burst[0][0]
+            targets = ", ".join(sorted(dev.syn_targets)[:6])
+            ports = ", ".join(str(p) for p in sorted(dev.syn_ports)[:12])
+            dev.add_action(when, f"TCP reconnaissance: SYN to {len(dev.syn_targets)} devices "
+                           f"({targets}) and {len(dev.syn_ports)} ports ({ports})")
+            findings.append(Finding(
+                title=f"TCP reconnaissance: {dev.label()}",
+                description=f"SYN to {len(dev.syn_targets)} devices and {len(dev.syn_ports)} ports. "
+                            "A SYN sent does not prove the port is open; "
+                            "the reply says that, not the attempt.",
+                severity="medium", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"targets {targets}; ports {ports}",
+                pattern="portscan"))
+        # ARP spoofing pattern: announcing someone else's IP repeatedly.
+        # 3+ claims = suspicion; dozens = confirmed pattern. A MAC conflict
+        # on the claimed IP raises confidence. One gratuitous ARP is normal.
+        for claimed_ip, count in dev.arp_claims.items():
+            conflict = len(arp_owners[claimed_ip]) >= 2
+            # 0.0.0.0 sender is an ARP probe (duplicate-address
+            # detection before taking an IP), not spoofing.
+            if claimed_ip in (dev.ip, "0.0.0.0") or count < 3 or not conflict:
+                continue
+            confirmed = count >= 20
+            conf = Confidence.HIGH if confirmed else Confidence.MEDIUM
+            word = "ARP spoofing" if confirmed else "possible ARP spoofing"
+            dev.add_action(dev.first_seen or 0,
+                           f"{word}: announces {claimed_ip} with its own MAC "
+                           f"({count} ARP announcements, IP claimed by "
+                           f"{len(arp_owners[claimed_ip])} MAC addresses); {claimed_ip} is not "
+                           "a second device, it is the spoofed identity", conf)
+            findings.append(Finding(
+                title=f"{word.capitalize()}: {dev.label()} announces {claimed_ip}",
+                description=f"{count} ARP announcements attribute {claimed_ip} to MAC "
+                            f"{dev.mac}, conflicting with other MAC address(es). "
+                            + ("Dozens of announcements sustain the poisoning: confirmed pattern."
+                               if confirmed else
+                               "Three or more announcements of someone else's IP is already serious suspicion, "
+                               "but it may still be a legitimate IP conflict.")
+                            + " The spoofed IP does not prove a second intruder.",
+                severity="high" if confirmed else "medium", confidence=conf,
+                module=MODULE_ID,
+                evidence=f"arp.src.proto_ipv4 == {claimed_ip}, eth.src == {dev.mac}, "
+                         f"{count} announcements",
+                pattern="arp_spoofing",
+                interpretation="ARP spoofing | repeatedly announcing someone else's IP with its own MAC | "
+                               "IP conflict, VRRP/HSRP failover, VM migration"))
+        if len(dev.icmp_targets) >= 4 and len(dev.snmp_targets) >= 2:
+            dev.add_action(dev.first_seen or 0,
+                           f"periodic ICMP checks to {len(dev.icmp_targets)} devices and "
+                           f"SNMP queries to {len(dev.snmp_targets)}: monitoring pattern, "
+                           "expected activity, not proof of intrusion",
+                           Confidence.MEDIUM)
+
+    # ── Identity contradictions ──
+    for dev in devices.values():
+        name_low = dev.name.lower()
+        vc_low = dev.vendor_class.lower()
+        is_printer_name = any(h in name_low for h in PRINTER_HINTS)
+        is_raspberry = dev.mac[:8] in RASPBERRY_OUIS
+        is_linux = "linux" in vc_low
+        if is_printer_name and (is_raspberry or is_linux):
+            why = []
+            if is_raspberry:
+                why.append(f"MAC {dev.mac} belongs to Raspberry Pi (OUI {dev.mac[:8]})")
+            if is_linux:
+                why.append(f"its DHCP fingerprint says \"{dev.vendor_class}\"")
+            dev.contradictions.append(
+                f"it announces itself as {dev.name} but {'; '.join(why)}: "
+                "it is not a typical office printer")
+        if is_printer_name and (len(dev.syn_targets) >= 4 or
+                                any("Telnet" in a[1] or "FTP" in a[1] for a in dev.actions)):
+            dev.contradictions.append(
+                "a printer does not scan the network or log in via Telnet/FTP to servers: "
+                "the behaviour does not match the announced identity")
+        if dev.contradictions:
+            findings.append(Finding(
+                title=f"Identity mismatch: {dev.label()}",
+                description=" ".join(dev.contradictions),
+                severity="high", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"name {dev.name} via {dev.names.get(dev.name, '?')}; "
+                         f"vendor class {dev.vendor_class or 'no data'}; MAC {dev.mac}",
+                pattern="identity_mismatch"))
+
+    # ── Protocol family actions, aggregated with the threshold of 10 ──
+    _existing = {"DNS", "DHCP", "mDNS", "LLMNR", "NBNS", "SNMP", "SNMP trap",
+                 "ICMP", "FTP", "Telnet", "SMTP", "POP3", "IMAP", "HTTP"}
+    grouped = {}
+    for when, mac, src, dst, proto, status, detail, client in proto_events:
+        if (proto in _existing and not detail.startswith("inside ")) or not mac:
+            continue
+        key = (mac, proto, dst if client else src, detail, status, client)
+        g = grouped.setdefault(key, [0, when])
+        g[0] += 1
+        g[1] = min(g[1], when)
+    by_device_proto = defaultdict(list)
+    for (mac, proto, peer, detail, status, client), (count, when) in grouped.items():
+        by_device_proto[(mac, proto)].append((when, peer, detail, status, client, count))
+    for (mac, proto), items in sorted(by_device_proto.items()):
+        # Routine encrypted/NTP traffic is told once in PROTOCOL
+        # COVERAGE, not repeated as an action on every device.
+        proto_total = coverage.get(proto, [0])[0]
+        notable_encrypted = proto in ("SSH/SFTP", "TACACS+", "WireGuard",
+                                      "OpenVPN", "IPsec ESP", "IKE/IPsec")
+        if proto == "NTP" and proto_total > 20:
+            continue
+        if items[0][3] == "encrypted" and proto_total > 20 and not notable_encrypted:
+            continue
+        if items[0][3] == "malformed" and proto_total > 100:
+            # Named and counted in PROTOCOL COVERAGE; one action per
+            # device would flood the story. Full MD has every packet.
+            continue
+        dev = device(mac)
+        items.sort()
+        total = sum(i[5] for i in items)
+        shown = items if len(items) <= 10 else items[:3]
+        for when, peer, detail, status, client, count in shown:
+            direction = f"to {peer}" if client else f"from {peer}"
+            suffix = f" (x{count}, aggregated; there is more in the full-data Markdown)" if count > 10 else \
+                (f" (x{count})" if count > 1 else "")
+            phrase = f"{proto} {direction}"
+            if detail:
+                phrase += f": {detail}"
+            elif status == "encrypted":
+                phrase += ": encrypted, content not readable"
+            dev.add_action(when, phrase + suffix,
+                           Confidence.HIGH if status == "readable" else
+                           Confidence.LOW if status == "malformed" else
+                           Confidence.MEDIUM)
+        if len(items) > 10:
+            rest = total - sum(i[5] for i in shown)
+            dev.add_action(items[0][0],
+                f"{proto}: and {rest} more packets in {len(items) - 3} other "
+                "exchanges, aggregated so the story stays readable (threshold 10); "
+                "there is more in the full-data Markdown",
+                Confidence.MEDIUM)
+        # Cleartext credential/query exposure is a finding, once per device+proto.
+        exposed = [i for i in items if any(w in i[2].lower() for w in
+                   ("cleartext query", "cleartext command", "community public",
+                    "community private", "password"))]
+        if exposed and proto.replace(" (malformed)", "") in (
+                "LDAP", "Redis", "MySQL", "PostgreSQL", "MQTT", "SNMP", "CLDAP"):
+            findings.append(Finding(
+                title=f"Cleartext {proto} exposure: {dev.label()}",
+                description=f"{proto} traffic readable in the capture: "
+                            f"{exposed[0][2]}. Anyone capturing the traffic "
+                            "reads it as-is.",
+                severity="medium", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"{dev.ip} {proto} x{total}",
+                pattern="cleartext_protocol_exposure",
+                timestamp=_ts(exposed[0][0])))
+
+    # ── Covert-channel hunt: generic shapes, XOR only with a key
+    # that appears in the capture itself ──
+    try:
+        from modules.covert import hunt as _covert_hunt
+        covert = _covert_hunt(all_frames)
+    except Exception:
+        covert = []
+    for item in covert:
+        conf = {"high": Confidence.HIGH, "medium": Confidence.MEDIUM,
+                "low": Confidence.LOW}[item["confidence"]]
+        findings.append(Finding(
+            title=item["title"], description=item["detail"],
+            severity="high" if item["kind"] == "xor_decrypted" else
+            "medium" if item["confidence"] in ("high", "medium") else "low",
+            confidence=conf, module=MODULE_ID, evidence=item["evidence"],
+            pattern="covert_channel" if item["kind"] != "xor_decrypted"
+            else "xor_decrypted_covert", timestamp=_ts(item["when"]),
+            interpretation="Covert channel | constant identifier, rare "
+                           "option, orderable fragments or encoded labels "
+                           "among random bytes | session IDs, vendor "
+                           "extensions, CDN/anti-spam lookups"))
+        # Attribute to the sending device when it is known by MAC.
+        if item["confidence"] != "low":
+            for dev in devices.values():
+                if dev.ip == item["src"]:
+                    dev.add_action(item["when"],
+                                   f"covert-channel shape: {item['title']}", conf)
+                    break
+
+    # ── Blacklist summary first: one line per device ──
+    interesting = [d for d in devices.values() if d.actions or d.contradictions or d.name]
+    danger_words = ("spoofing", "exfiltrates", "cleartext credentials",
+                    "reconnaissance", "contradictory DNS")
+    suspect_words = ("possible", "beaconing", "bulk", "rogue", "failed login",
+                     "covert-channel", "hex-encoded text decoded",
+                     "fragments reassemble", "timing channel",
+                     "cleartext Telnet", "cleartext password", "cleartext query",
+                     "cleartext command", "community public", "SMB1")
+
+    def level_and_phrase(dev):
+        texts = [a[1] for a in sorted(dev.actions)]
+        judged = [t for t in texts if "(malformed)" not in t]
+        danger = [t for t in judged if any(w in t for w in danger_words)]
+        suspect = [t for t in judged if any(w in t for w in suspect_words)]
+        if dev.contradictions or danger:
+            phrase = (dev.contradictions[0] if dev.contradictions
+                      else danger[0])
+            return "DANGEROUS", phrase
+        if suspect:
+            return "SUSPICIOUS", suspect[0]
+        interesting_texts = [t for t in texts if "DHCP" not in t]
+        return "NORMAL", (interesting_texts[0] if interesting_texts else
+                          texts[0] if texts else "present in the capture, nothing notable")
+
+    ranked = sorted(interesting,
+                    key=lambda d: ({"DANGEROUS": 0, "SUSPICIOUS": 1, "NORMAL": 2}
+                                   [level_and_phrase(d)[0]], d.first_seen or 0))
+    lines = ["SUMMARY - DEVICES TO WATCH",
+             "One line per device. Full detail, aggregated without duplicates, follows."]
+    shown_counts = Counter()
+    hidden_counts = Counter()
+    caps = {"DANGEROUS": 50, "SUSPICIOUS": 25, "NORMAL": 10}
+    for dev in ranked:
+        level, phrase = level_and_phrase(dev)
+        if len(ranked) > 60:
+            shown_counts[level] += 1
+            if shown_counts[level] > caps[level]:
+                hidden_counts[level] += 1
+                continue
+        phrase = phrase.split(";")[0].strip()
+        if len(phrase) > 140:
+            phrase = phrase[:137].rstrip() + "..."
+        lines.append(f"[{level}] supposed {dev.name or 'unnamed'} "
+                     f"({dev.ip}, MAC {dev.mac}): {phrase}")
+    for level in ("DANGEROUS", "SUSPICIOUS", "NORMAL"):
+        if hidden_counts[level]:
+            lines.append(f"[{level}] and {hidden_counts[level]} more "
+                         f"{level.lower()} devices, aggregated so the "
+                         "summary stays readable; there is more in the "
+                         "full-data Markdown")
+    lines.append("")
+
+    # ── Render story ──
+    lines.append("CAPTURE STORY")
+    lines.append("What the capture shows, device by device. Identity is supposed: "
+                 "an announced name does not prove who it is, and an IP/MAC can be cloned.")
+    lines.append("")
+    interesting = [d for d in devices.values() if d.actions or d.contradictions or d.name]
+    interesting.sort(key=lambda d: (0 if d.contradictions else 1, d.first_seen or 0))
+    story_hidden = 0
+    story_shown_counts = Counter()
+    story_caps = {"DANGEROUS": 50, "SUSPICIOUS": 25, "NORMAL": 25}
+    for dev in interesting:
+        level = level_and_phrase(dev)[0]
+        if not dev.contradictions and len(interesting) > 60:
+            story_shown_counts[level] += 1
+            if story_shown_counts[level] > story_caps[level]:
+                story_hidden += 1
+                continue
+        lines.append(f"This device, supposed {dev.name or 'unnamed'} "
+                     f"({dev.ip}, MAC {dev.mac}):")
+        if dev.vendor_class:
+            lines.append(f"  DHCP fingerprint: {dev.vendor_class}")
+        for contra in dev.contradictions:
+            lines.append(f"  CONTRADICTION: {contra}")
+        actions = sorted(dev.actions)
+        for when, text, conf in actions[:40]:
+            lines.append(f"  [{_ts(when)}] did: {text} (confidence {conf})")
+        if len(actions) > 40:
+            lines.append(f"  ... and {len(actions) - 40} more actions by the same device, "
+                         "summarised so the story stays readable; "
+                         "there is more in the full-data Markdown")
+        lines.append("")
+    if story_hidden:
+        lines.append(f"... and {story_hidden} more devices, aggregated "
+                     "so the story stays readable; there is more in the "
+                     "full-data Markdown. Dangerous and suspicious "
+                     "devices are never aggregated away.")
+        lines.append("")
+
+    if mails:
+        lines.append("EMAILS READ IN CLEARTEXT")
+        for mail in sorted(mails, key=lambda m: m["time"]):
+            lines.append(f"[{_ts(mail['time'])}] {mail['client_ip']} -> {mail['server_ip']} "
+                         f"{mail.get('proto', 'SMTP')}")
+            lines.append(f"  From: {mail['from'] or '?'}  To: {', '.join(mail['to']) or '?'}")
+            lines.append(f"  Subject: {mail['subject'] or '(no subject)'}")
+            if mail["body"]:
+                lines.append(f"  Body: {mail['body']}")
+            lines.append("")
+
+    anomalies = []
+    seen_anomalies = set()
+    for when, proto_key, mac, src, dst, snippet, why in anomaly_candidates:
+        rare = proto_counts[proto_key] <= 3
+        if why == "readable sentence in a non-cleartext protocol" and not rare:
+            continue
+        sig = (proto_key, snippet)
+        if sig in seen_anomalies:
+            continue
+        seen_anomalies.add(sig)
+        anomalies.append((when, proto_key, mac, src, dst, snippet, why, rare))
+    anomalies.sort(key=lambda a: (0 if a[6] == "flag-shaped token" else 1, a[0]))
+    for when, proto_key, mac, src, dst, snippet, why, rare in anomalies[:25]:
+        findings.append(Finding(
+            title=f"Anomalous text in {proto_key}: {snippet[:80]}",
+            description=f"Readable text where it does not belong ({why}"
+                        + (", isolated/rare protocol in this capture" if rare else "")
+                        + f"): \"{snippet}\"",
+            severity="high" if why == "flag-shaped token" else "medium",
+            confidence=Confidence.MEDIUM, module=MODULE_ID,
+            evidence=f"{_ts(when)} {src} (MAC {mac}) -> {dst} via {proto_key}",
+            pattern="anomalous_text", timestamp=_ts(when),
+            interpretation="Hidden data | readable text in a protocol/zone "
+                           "nobody reads | debug string, vendor extension, "
+                           "legitimate text field"))
+    if anomalies:
+        lines.append("ANOMALOUS TEXT IN UNEXPECTED PLACES")
+        lines.append("Readable text in rare protocols, isolated packets or "
+                     "flag-shaped tokens. Shown verbatim; judge it, do not "
+                     "assume it:")
+        for when, proto_key, mac, src, dst, snippet, why, rare in anomalies[:25]:
+            lines.append(f"  [{_ts(when)}] {proto_key} {src} -> {dst} "
+                         f"({why}{', rare/isolated' if rare else ''}): {snippet}")
+        if len(anomalies) > 25:
+            lines.append(f"  ... and {len(anomalies) - 25} more, aggregated; "
+                         "there is more in the full-data Markdown")
+        lines.append("")
+
+    # ── Flag candidates summary: every flag-shaped text decoded,
+    # real vs decoy with evidence and confidence, none hidden ──
+    flag_candidates = []
+    _seen_flags = set()
+    for item in covert:
+        flag_text = item.get("flag_text")
+        if flag_text and flag_text not in _seen_flags:
+            _seen_flags.add(flag_text)
+            flag_candidates.append(item)
+    # Flags the anomalous-text hunt read verbatim count too.
+    try:
+        from modules.covert import _flag_assessment as _assess_flag
+    except Exception:
+        _assess_flag = lambda _t: (False, [])
+    for when, proto_key, _mac, src, dst, snippet, why, _rare in anomalies:
+        m = re.search(r"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]{3,120}\}",
+                      snippet)
+        if m and m.group(0) not in _seen_flags:
+            _seen_flags.add(m.group(0))
+            is_decoy, reasons = _assess_flag(m.group(0))
+            flag_candidates.append({
+                "flag_text": m.group(0),
+                "flag_assessment": "decoy" if is_decoy else "real",
+                "flag_reasons": reasons, "confidence": "high",
+                "proto": proto_key, "when": when,
+                "evidence": f"{src} -> {dst} via {proto_key} ({why})"})
+    if flag_candidates:
+        real = [i for i in flag_candidates
+                if i.get("flag_assessment") == "real"]
+        decoys = [i for i in flag_candidates
+                  if i.get("flag_assessment") != "real"]
+        lines.append("FLAG CANDIDATES")
+        lines.append(f"  possible lab flags: {len(flag_candidates)}")
+        lines.append(f"  real flags: {len(real)}")
+        lines.append(f"  decoys: {len(decoys)}")
+        for item in real:
+            lines.append(f"  real flag: {item['flag_text']}")
+        if decoys:
+            lines.append("  decoy content: " + "; ".join(
+                i["flag_text"] for i in decoys))
+        for item in flag_candidates:
+            verdict = ("real flag candidate"
+                       if item.get("flag_assessment") == "real"
+                       else "decoy")
+            reasons = item.get("flag_reasons") or []
+            lines.append(
+                f"  - {item['flag_text']} ({verdict}, confidence "
+                f"{item['confidence']}) via {item['proto']}: "
+                f"{item['evidence']}"
+                + (f"; decoy reasons: {'; '.join(reasons)}"
+                   if reasons else
+                   "; no decoy wording, complete flag through a "
+                   "hidden channel"))
+        lines.append("")
+
+    if covert:
+        lines.append("COVERT CHANNEL HUNT")
+        lines.append("Generic covert shapes: constant identifiers among "
+                     "random bytes, rare/experimental option content, "
+                     "orderable fragments, distributed encoded labels, "
+                     "ARP/ICMP/DNS field channels and IP ID/TTL/window/"
+                     "timing channels. XOR is "
+                     "decrypted only when the key appears in the capture "
+                     "itself; without a key it is counted as encrypted, "
+                     "never invented:")
+        for item in covert[:15]:
+            lines.append(f"  [{_ts(item['when'])}] {item['title']} "
+                         f"(confidence {item['confidence']})")
+            lines.append(f"    {item['detail']}")
+            lines.append(f"    Evidence: {item['evidence']}")
+        if len(covert) > 15:
+            lines.append(f"  ... and {len(covert) - 15} more covert "
+                         "findings, aggregated; there is more in the "
+                         "full-data Markdown")
+        lines.append("")
+
+    if coverage:
+        lines.append("PROTOCOL COVERAGE")
+        lines.append("Every known protocol family present, and how far the "
+                     "story could read it. Encrypted means counted and "
+                     "named, never invented:")
+        for proto, (count, status, examples, macs) in sorted(
+                coverage.items(), key=lambda kv: -kv[1][0]):
+            example = sorted(examples)[0] if examples else ""
+            if len(example) > 110:
+                example = example[:107].rstrip() + "..."
+            lines.append(f"  {proto}: {count} packets, {len(macs)} device(s), "
+                         f"{status}" + (f" - e.g. {example}" if example else ""))
+        lines.append("")
+
+    if untranslated:
+        lines.append("PRESENT BUT NOT TRANSLATED BY THE STORY ENGINE")
+        lines.append("Counted so nothing is silently ignored; the module "
+                     "evidence below may still describe it:")
+        for what, count in untranslated.most_common(12):
+            lines.append(f"  {what}: {count} packets")
+        if len(untranslated) > 12:
+            rest = sum(c for _, c in untranslated.most_common()[12:])
+            lines.append(f"  and {len(untranslated) - 12} more kinds "
+                         f"({rest} packets), aggregated; there is more "
+                         "in the full-data Markdown")
+        lines.append("")
+
+    story_text = "\n".join(lines).strip() + "\n"
+
+    # ── Full untrimmed story for the giant Markdown ──
+    full = ["FULL CAPTURE STORY (nothing trimmed)",
+            "Every device and action the story engine derived. Packet-"
+            "level repeats live in the packet-by-packet section of the "
+            "full-data Markdown.", ""]
+    for dev in sorted(devices.values(),
+                      key=lambda d: (d.first_seen or 0, d.mac)):
+        full.append(f"This device, supposed {dev.name or 'unnamed'} "
+                    f"({dev.ip}, MAC {dev.mac}):")
+        if dev.vendor_class:
+            full.append(f"  DHCP fingerprint: {dev.vendor_class}")
+        for contra in dev.contradictions:
+            full.append(f"  CONTRADICTION: {contra}")
+        for when, text, conf in sorted(dev.actions):
+            full.append(f"  [{_ts(when)}] did: {text} (confidence {conf})")
+        if not dev.actions and not dev.contradictions:
+            full.append("  present in the capture, no story action derived")
+        full.append("")
+    if mails:
+        full.append("EMAILS READ IN CLEARTEXT (all)")
+        for mail in sorted(mails, key=lambda m: m["time"]):
+            full.append(f"[{_ts(mail['time'])}] {mail['client_ip']} -> "
+                        f"{mail['server_ip']} {mail.get('proto', 'SMTP')}")
+            full.append(f"  From: {mail['from'] or '?'}  "
+                        f"To: {', '.join(mail['to']) or '?'}")
+            full.append(f"  Subject: {mail['subject'] or '(no subject)'}")
+            if mail["body"]:
+                full.append(f"  Body: {mail['body']}")
+            full.append("")
+    if anomalies:
+        full.append("ANOMALOUS TEXT IN UNEXPECTED PLACES (all)")
+        for when, proto_key, mac, src, dst, snippet, why, rare in anomalies:
+            full.append(f"  [{_ts(when)}] {proto_key} {src} -> {dst} "
+                        f"({why}{', rare/isolated' if rare else ''}): {snippet}")
+        full.append("")
+    if flag_candidates:
+        real = [i for i in flag_candidates
+                if i.get("flag_assessment") == "real"]
+        decoys = [i for i in flag_candidates
+                  if i.get("flag_assessment") != "real"]
+        full.append("FLAG CANDIDATES (all)")
+        full.append(f"  possible lab flags: {len(flag_candidates)}")
+        full.append(f"  real flags: {len(real)}")
+        full.append(f"  decoys: {len(decoys)}")
+        for item in real:
+            full.append(f"  real flag: {item['flag_text']}")
+        if decoys:
+            full.append("  decoy content: " + "; ".join(
+                i["flag_text"] for i in decoys))
+        for item in flag_candidates:
+            full.append(f"  - {item['flag_text']} "
+                        f"({item.get('flag_assessment')}, confidence "
+                        f"{item['confidence']}) via {item['proto']}: "
+                        f"{item['evidence']}")
+        full.append("")
+    if covert:
+        full.append("COVERT CHANNEL HUNT (all)")
+        for item in covert:
+            full.append(f"  [{_ts(item['when'])}] {item['title']} "
+                        f"(confidence {item['confidence']})")
+            full.append(f"    {item['detail']}")
+            full.append(f"    Evidence: {item['evidence']}")
+            if item.get("decrypted"):
+                full.append(f"    Decrypted verbatim: {item['decrypted']}")
+        full.append("")
+    if coverage:
+        full.append("PROTOCOL COVERAGE (all examples)")
+        for proto, (count, status, examples, macs) in sorted(
+                coverage.items(), key=lambda kv: -kv[1][0]):
+            full.append(f"  {proto}: {count} packets, {len(macs)} device(s), {status}")
+            for example in sorted(examples):
+                full.append(f"    e.g. {example}")
+        full.append("")
+    if untranslated:
+        full.append("PRESENT BUT NOT TRANSLATED BY THE STORY ENGINE (all kinds)")
+        for what, count in untranslated.most_common():
+            full.append(f"  {what}: {count} packets")
+        full.append("")
+    full_text = "\n".join(full).strip() + "\n"
+    return {"story_text": story_text, "full_text": full_text,
+            "findings": findings, "devices": devices, "mails": mails,
+            "coverage": coverage, "untranslated": untranslated,
+            "anomalies": anomalies, "covert": covert}
+
+
+def run(pcap_path, config, console):
+    """Run the story engine, print it, stash text in config, return findings."""
+    try:
+        from modules.capture import read_once
+        result = analyze_packets_detailed(read_once(pcap_path).packets)
+        story_text, findings = result["story_text"], result["findings"]
+    except Exception as e:
+        console.print(f"  [bold red][FAIL] Story engine could not read the capture: {e}[/]")
+        config["story_error"] = str(e)
+        return []
+    config["story_text"] = story_text
+    config["story_full_text"] = result["full_text"]
+    for line in story_text.splitlines():
+        console.print("  " + line.replace("[", "(").replace("]", ")") if line else "")
+    return findings

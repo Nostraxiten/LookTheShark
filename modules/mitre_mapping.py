@@ -12,7 +12,7 @@ from typing import List
 
 from rich.console import Console
 
-from modules import Finding
+from modules import Finding, aggregate_findings
 from ui.theme import module_header, module_footer
 
 
@@ -66,8 +66,10 @@ def run(findings: List[Finding], config: dict, console: Console) -> None:
             console.print(f"    [bold cyan]*[/] {t}")
         console.print()
         
-        # Display attack explanations if present
-        explanations = [f for f in findings if f.mitre_name and f.interpretation]
+        # One explanation per technique/protocol, with count and devices:
+        # repeated identical findings are noise, not information.
+        explanations = aggregate_findings(
+            [f for f in findings if f.mitre_name and f.interpretation])
         if explanations:
             console.print("  [bold white]Attack Explanations & Context:[/]")
             console.print()
@@ -75,12 +77,20 @@ def run(findings: List[Finding], config: dict, console: Console) -> None:
                 parts = [p.strip() for p in f.interpretation.split("|")]
                 if len(parts) == 3:
                     attack_type, pattern_ev, legit_alt = parts
-                    console.print(f"    [bold color(81)]* {f.mitre_name}[/] - [bold white]{attack_type}[/]")
+                    console.print(f"    [bold color(81)]* {f.mitre_name}[/] - [bold white]{attack_type}[/]"
+                                  + (f" [dim](x{f.count})[/]" if f.count > 1 else ""))
                     console.print(f"      [dim]Evidence/Pattern:[/] {pattern_ev}")
+                    if f.devices:
+                        console.print(f"      [dim]Devices involved:[/] {f.devices}")
                     console.print(f"      [dim]Legitimate Context:[/] {legit_alt}")
                 else:
                     console.print(f"    [bold color(81)]* {f.mitre_name}[/]: {f.interpretation}")
                 console.print()
+        if any(f.count > 10 for f in explanations):
+            console.print("  [dim]Repeated findings were aggregated above "
+                          "the threshold of 10; there is more in the "
+                          "full-data Markdown (100%, repeats included).[/]")
+            console.print()
     else:
         console.print("  [dim]No findings with patterns mappable to MITRE in this capture.[/]")
         console.print()

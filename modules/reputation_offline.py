@@ -11,7 +11,7 @@ from typing import List
 
 from rich.console import Console
 
-from modules import Finding, Confidence, safe_get_attr, is_private_ip
+from modules import Finding, aggregate_findings, Confidence, safe_get_attr, is_private_ip
 from ui.theme import module_header, module_footer, severity_style
 
 
@@ -128,6 +128,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
     if findings:
         console.print(f"  [bold bright_red][!] Matches found in local reputation feeds![/]")
         console.print()
+        findings = aggregate_findings(findings)
         for f in findings[:10]:
             console.print(f"  {severity_style(f.severity)}  {f.title}")
             console.print(f"      [dim]{f.description}[/]")

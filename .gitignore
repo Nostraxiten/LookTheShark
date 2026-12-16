@@ -1,33 +1,6 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
-
-# C extensions
-*.so
-
-# Distribution / packaging
-build/
-dist/
-*.egg-info/
-*.egg
-
-# Virtual environments
+corpus/
 .venv/
-venv/
-env/
-ENV/
+__pycache__/
+*.pyc
 
-# Output and temp files
-extracted_files/
-reports/
-*.pcap
-*.pcapng
-*.cap
-*.log
-
-# IDE & OS
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+corpus/

@@ -1,4 +1,4 @@
-# LookTheShark
+# LookingTheShark
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
@@ -15,7 +15,7 @@
 
 ## Overview
 
-**LookTheShark** is a network digital forensics (DFIR) analysis framework designed to automate the transformation of raw traffic captures (.pcap and .pcapng files) into structured, readable reports.
+**LookingTheShark** is a network digital forensics (DFIR) analysis framework designed to automate the transformation of raw traffic captures (.pcap and .pcapng files) into structured, readable reports.
 
 The tool reads network packets, reconstructs sessions, maps anomalous behavior against MITRE ATT&CK framework techniques, and provides a comparison (diff) engine to contrast baseline behavior captures against potential security incidents.
 
@@ -79,13 +79,29 @@ git clone https://github.com/nostraxiten/LookTheShark.git
 cd LookTheShark
 ```
 
-### 2. Install required dependencies
+### 2. Install everything
 ```bash
+./install.sh
+```
+
+The installer checks that Python 3 exists, creates the virtual environment,
+installs the requirements inside it, and tells you how to start. If you
+prefer to do it by hand:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 > [!IMPORTANT]
 > Verify that running `tshark -v` responds correctly in your terminal before launching the application.
+
+When the requirements are in, the installer prints:
+
+```text
+Run Looktheshark to get started now.
+```
 
 ---
 
@@ -123,6 +139,7 @@ python lookingtheshark.py --diff baseline.pcap incident.pcap
 | `--deep` | Flag | Enables advanced search heuristics (Beaconing, DGA, Exfiltration). |
 | `--mitre` | Flag | Associates findings with MITRE ATT&CK techniques. |
 | `--anonymize` | Flag | Replaces IPs with aliases (e.g. Host-A, Host-B) in the report export. |
+| `--treat-as-real` | Flag | If the capture looks synthetic, run the full analysis without asking. The warning stays in the output and the report. Without the flag, interactive runs ask "the pcap could be synthetic, run tests as if it were real?" and a no stops after the synthetic summary. |
 | `--format <format>` | Text | Report output formats (supports `md`, `json`, `html`). |
 | `--diff <file1> <file2>` | Dual path | Performs a behavioral comparison between two captures. |
 | `--whitelist-ips <path>` | File | Specifies a list of IPs to ignore during analysis heuristics. |

@@ -13,7 +13,7 @@ from typing import List
 
 from jinja2 import Environment, FileSystemLoader
 
-from modules import Finding
+from modules import Finding, aggregate_findings
 
 
 MODULE_NUM  = 13
@@ -69,7 +69,7 @@ def get_jinja_env():
     return Environment(loader=FileSystemLoader(template_dir))
 
 
-def export_markdown(findings: List[Finding], capture_info: dict, out_path: str):
+def export_markdown(findings: List[Finding], capture_info: dict, out_path: str, story_text: str = "", synthetic_notice: str = ""):
     env = get_jinja_env()
     try:
         template = env.get_template("report.md.j2")
@@ -77,6 +77,8 @@ def export_markdown(findings: List[Finding], capture_info: dict, out_path: str):
         # Fallback if template is missing
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(f"# LookingTheShark Report\n\n**Capture**: {capture_info.get('name')}\n\n")
+            if synthetic_notice:
+                f.write("> **" + synthetic_notice.replace("\n", "\n> ") + "\n\n")
             for fd in findings:
                 f.write(f"### [{fd.severity.upper()}] {fd.title}\n")
                 f.write(f"- **Description**: {fd.description}\n")
@@ -90,11 +92,16 @@ def export_markdown(findings: List[Finding], capture_info: dict, out_path: str):
         findings=findings,
         capture=capture_info,
     )
+    if synthetic_notice:
+        content = ("> **" + synthetic_notice.replace("\n", "\n> ")
+                   + "\n\n" + content)
+    if story_text:
+        content = content.rstrip() + "\n\n## Capture story\n\n```text\n" + story_text + "```\n"
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(content)
 
 
-def export_html(findings: List[Finding], capture_info: dict, out_path: str):
+def export_html(findings: List[Finding], capture_info: dict, out_path: str, synthetic_notice: str = ""):
     env = get_jinja_env()
     try:
         template = env.get_template("report.html.j2")
@@ -107,6 +114,18 @@ def export_html(findings: List[Finding], capture_info: dict, out_path: str):
         findings=findings,
         capture=capture_info,
     )
+    if synthetic_notice:
+        import html as _html
+        banner = ("<div style=\"border:2px solid #b58900;padding:1em;margin:1em 0\">"
+                  "<pre>" + _html.escape(synthetic_notice) + "</pre></div>")
+        if "<body" in content:
+            head, sep, tail = content.partition(">")
+            # insert after the opening body tag, not the first tag overall
+            idx = content.lower().find("<body")
+            end = content.find(">", idx)
+            content = content[:end + 1] + banner + content[end + 1:]
+        else:
+            content = banner + content
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(content)
 
@@ -119,6 +138,8 @@ def export_json(findings: List[Finding], capture_info: dict, out_path: str):
             "capture_file": capture_info.get("name", ""),
             "packets": capture_info.get("packets", 0),
         },
+        "story": capture_info.get("story_text", ""),
+        "synthetic_assessment": capture_info.get("synthetic_assessment"),
         "findings": [dataclasses.asdict(f) for f in findings]
     }
     with open(out_path, "w", encoding="utf-8") as f:
@@ -130,9 +151,9 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
 
     # Anonymise if requested
     if config.get("anonymize", False):
-        findings_to_export = anonymize_findings(findings)
+        findings_to_export = aggregate_findings(anonymize_findings(findings))
     else:
-        findings_to_export = findings
+        findings_to_export = aggregate_findings(findings)
 
     # Sort findings by severity for the templates
     findings_to_export.sort(
@@ -144,15 +165,36 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
 
     if "md" in fmt:
         path = f"{base_name}.md"
-        export_markdown(findings_to_export, capture_info, path)
+        export_markdown(findings_to_export, capture_info, path, config.get("story_text", ""), config.get("synthetic_notice", ""))
         print(f"[+] Markdown report generated: {path}")
 
     if "html" in fmt:
         path = f"{base_name}.html"
-        export_html(findings_to_export, capture_info, path)
+        export_html(findings_to_export, capture_info, path, config.get("synthetic_notice", ""))
         print(f"[+] HTML report generated: {path}")
 
     if "json" in fmt:
         path = f"{base_name}.json"
         export_json(findings_to_export, capture_info, path)
         print(f"[+] JSON report generated: {path}")
+
+    # The giant: 100% of the data, repeats included, by default.
+    if config.get("full_report", True):
+        from modules.full_report import build_full_markdown, full_report_path
+        from modules import raw_findings
+        raw = config.get("findings_raw") or raw_findings() or findings
+        packets = None
+        shared = config.get("shared_capture")
+        if shared is not None:
+            packets = shared.packets
+        path = full_report_path(config)
+        try:
+            _path, packet_lines = build_full_markdown(
+                path, raw, config, capture_info,
+                files=config.get("extractable_files") or [],
+                packets=packets)
+            config["full_report_path"] = path
+            print(f"[+] Full data Markdown generated (100%, repeats "
+                  f"included, {packet_lines} packet lines): {path}")
+        except Exception as e:
+            print(f"[!] Full data Markdown could not be generated: {e}")

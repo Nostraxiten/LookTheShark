@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.table import Table
 from rich import box
 
-from modules import Finding, Confidence, is_private_ip, format_bytes, safe_get_attr, safe_int
+from modules import Finding, aggregate_findings, Confidence, is_private_ip, format_bytes, safe_get_attr, safe_int
 from ui.theme import module_header, module_footer, severity_style
 
 
