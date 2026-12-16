@@ -447,6 +447,13 @@ def _header_channels(frames, findings, key_candidates, extra_ciphertexts):
         for field, values in series.items():
             for encoding, decoded in _field_decodings(values):
                 text = _readable_text(decoded)
+                raw = decoded[:len(text)] if text else b""
+                monotonic = len(raw) >= 12 and sum(
+                    1 for a, b in zip(raw, raw[1:]) if 0 <= b - a <= 4
+                ) >= 0.8 * (len(raw) - 1)
+                near_constant = len(set(values)) <= 3 and "LSB" not in encoding
+                if monotonic or near_constant:
+                    text = ""
                 if text and (len(text) >= 12 or _FLAG_RE.search(decoded)):
                     findings.append({
                         "kind": "header_field_channel",
@@ -1018,21 +1025,35 @@ def hunt(frames, max_groups=400, sample_per_group=200):
 
     # Encrypted-looking groups with no key in the capture: counted,
     # named, never invented.
+    # One aggregated line per sender: bulk binary (file transfers,
+    # executables) looks encrypted too, so this is counted once,
+    # never spammed per flow and never suspicion on its own.
+    enc_by_sender = {}
     for proto, group in encrypted_groups:
         if proto in decrypted_protos:
             continue
         fr = group[0]
+        src = fr.ip_src or fr.ip6_src
+        entry = enc_by_sender.setdefault(src, {"fr": fr, "protos": [],
+                                               "count": 0})
+        entry["protos"].append(proto)
+        entry["count"] += len(group)
+    for src, entry in enc_by_sender.items():
+        fr = entry["fr"]
+        protos = ", ".join(sorted(set(entry["protos"]))[:6])
         findings.append({
             "kind": "encrypted_no_key",
-            "title": f"Encrypted-looking {proto} payloads, no key in capture",
-            "detail": (f"{len(group)} sampled {proto} payloads look "
-                       "encrypted/random and no XOR key for them appears "
-                       "in the capture. Counted as encrypted without a "
-                       "key; content is not invented."),
-            "evidence": (f"{fr.ip_src or fr.ip6_src} -> "
-                         f"{fr.ip_dst or fr.ip6_dst} via {proto}"),
-            "confidence": "low", "proto": proto,
-            "src": fr.ip_src or fr.ip6_src, "dst": fr.ip_dst or fr.ip6_dst,
+            "title": (f"Encrypted-looking payloads from {src}, "
+                      "no key in capture"),
+            "detail": (f"{entry['count']} sampled payloads ({protos}) "
+                       "look encrypted/random and no XOR key for them "
+                       "appears in the capture. Bulk binary transfers "
+                       "look the same, so this is counted once as "
+                       "encrypted without a key; content is not "
+                       "invented and this alone is not suspicion."),
+            "evidence": f"{src} -> {fr.ip_dst or fr.ip6_dst} via {protos}",
+            "confidence": "low", "proto": protos,
+            "src": src, "dst": fr.ip_dst or fr.ip6_dst,
             "when": fr.time, "decrypted": ""})
 
     for f in findings:

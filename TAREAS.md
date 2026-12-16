@@ -311,3 +311,12 @@ Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
   timing NOPE parcial), 380 líneas, ~12 s pared sin tshark en la VM.
   Tests 119 passed + 1 skipped; regresión Wally intacto, lab 100k flag
   NTP y megabench 500k flag IPv6 siguen enseñadas.
+- Regalos reales a ciegas (2026-12-16): HTTP x2, web, forensic noise,
+  FTP, DNS 8k, Wireshark5de5 (exe+FTP), equipo-2.72 (escaneo a anuchi)
+  y spoof.pcapng 240k (ARP spoofing gateway real, 86 s). Tambaleos
+  arreglados genéricos: DNS normal en historia agregada, PASS vacío no
+  se come QUIT, cabeceras secuenciales no son covert, SYN sin payload
+  no es servicio, binario grande sin keyword anómala, cifrado sin clave
+  agregado por emisor, sonda ARP 0.0.0.0 DAD no es spoofing, .example
+  pesa menos en sintético. Tests 125/125, regresión Wally/lab/task2 OK.
+  Outputs y tabla en ~/workspace/your_files/regalos/.

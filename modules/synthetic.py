@@ -123,7 +123,7 @@ def assess_packets(packets):
 
     if lab_names:
         signals.append(_signal(
-            "Laboratory names in DNS", 20,
+            "Laboratory names in DNS", 10,
             f"{sum(lab_names.values())} queries to domains reserved for "
             f"examples: {', '.join(sorted(lab_names)[:5])}"))
     elif dns_names and local_names / dns_names > 0.8:

@@ -960,8 +960,8 @@ def classify(frame, _depth=0):
             if "malformed" in suffix and ok:
                 ok, reason = False, "tunnel interior is malformed"
         if not ok:
-            evidence = detail or (", ".join(_strings(data, limit=3))
-                                  if data else "")
+            evidence = " ".join((detail or (", ".join(
+                _strings(data, limit=3)) if data else "")).split())
             detail = (f"malformed {proto}-shaped traffic: {reason}"
                       + (f"; readable evidence: {evidence}" if evidence else ""))
             return {"proto": proto, "status": "malformed", "detail": detail,

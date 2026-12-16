@@ -309,7 +309,10 @@ def analyze_packets_detailed(packets):
             hit = _flag_re.search(fr.payload)
             cleartext = proto_key in ("TCP/80", "TCP/25", "TCP/21", "TCP/23",
                                       "TCP/110", "TCP/143", "TCP/443")
-            keyword = None if hit or cleartext else _keyword_re.search(fr.payload)
+            printable = sum(1 for b in fr.payload[:512]
+                            if 32 <= b < 127 or b in (9, 10, 13)) / max(1, min(len(fr.payload), 512))
+            bulk_binary = len(fr.payload) > 512 and printable < 0.85
+            keyword = None if hit or cleartext or bulk_binary else _keyword_re.search(fr.payload)
             if hit or keyword:
                 start = max(0, (hit or keyword).start() - 24)
                 snippet = _clean(_decode(fr.payload[start:start + 160]))
@@ -350,7 +353,7 @@ def analyze_packets_detailed(packets):
                 cov[2].add(info["detail"])
             if src_mac:
                 cov[3].add(src_mac)
-            if fr.payload_len or fr.tcp_flags & 0x02:
+            if fr.payload_len:
                 proto_events.append((when, src_mac, src_ip, dst_ip, display,
                                      info["status"], info["detail"], info["client"]))
             inner = info.get("inner")
@@ -471,10 +474,11 @@ def analyze_packets_detailed(packets):
             else:
                 smtp_noise[client_mac] += 1
         elif proto == "FTP":
-            users = re.findall(r"USER\s+(\S+)", client_text)
-            passwords = re.findall(r"PASS\s+(\S+)", client_text)
-            retrs = re.findall(r"RETR\s+(\S+)", client_text)
-            stors = re.findall(r"STOR\s+(\S+)", client_text)
+            users = re.findall(r"(?m)^USER[ \t]+(\S+)", client_text)
+            passwords = re.findall(r"(?m)^PASS[ \t]+(\S+)", client_text)
+            empty_pass = bool(re.search(r"(?m)^PASS[ \t]*\r?$", client_text))
+            retrs = re.findall(r"(?m)^RETR[ \t]+(\S+)", client_text)
+            stors = re.findall(r"(?m)^STOR[ \t]+(\S+)", client_text)
             failures = server_text.count("530")
             success = "230" in server_text
             desc = f"FTP to {server_ip}"
@@ -482,6 +486,8 @@ def analyze_packets_detailed(packets):
                 desc += f" with user {users[-1]}"
             if passwords:
                 desc += f" and cleartext password {passwords[-1]}"
+            elif empty_pass:
+                desc += " and an empty password (PASS with no argument)"
             if failures:
                 desc += f"; {failures} failed login(s) (530)"
             if success:
@@ -641,6 +647,16 @@ def analyze_packets_detailed(packets):
 
     # ── DNS: normal names, typos, exfiltration ──
     for mac, queries in dns_by_device.items():
+        # Normal DNS is story too: aggregated, never silence.
+        servers = Counter(server for _w, _q, server in queries)
+        names = Counter(q.rstrip(".") for _w, q, _s in queries)
+        top = ", ".join(f"{n} x{c}" for n, c in names.most_common(5))
+        srv = ", ".join(f"{ip} x{c}" for ip, c in servers.most_common(3))
+        device(mac).add_action(
+            min(w for w, _q, _s in queries),
+            f"asks DNS ({srv}): {len(queries)} queries, "
+            f"{len(names)} distinct names; most asked: {top}",
+            Confidence.HIGH)
         dev = device(mac)
         by_domain = defaultdict(list)
         for when, qname, server in queries:
@@ -767,7 +783,9 @@ def analyze_packets_detailed(packets):
         # on the claimed IP raises confidence. One gratuitous ARP is normal.
         for claimed_ip, count in dev.arp_claims.items():
             conflict = len(arp_owners[claimed_ip]) >= 2
-            if claimed_ip == dev.ip or count < 3 or not conflict:
+            # 0.0.0.0 sender is an ARP probe (duplicate-address
+            # detection before taking an IP), not spoofing.
+            if claimed_ip in (dev.ip, "0.0.0.0") or count < 3 or not conflict:
                 continue
             confirmed = count >= 20
             conf = Confidence.HIGH if confirmed else Confidence.MEDIUM
@@ -920,11 +938,12 @@ def analyze_packets_detailed(packets):
                            "among random bytes | session IDs, vendor "
                            "extensions, CDN/anti-spam lookups"))
         # Attribute to the sending device when it is known by MAC.
-        for dev in devices.values():
-            if dev.ip == item["src"]:
-                dev.add_action(item["when"],
-                               f"covert-channel shape: {item['title']}", conf)
-                break
+        if item["confidence"] != "low":
+            for dev in devices.values():
+                if dev.ip == item["src"]:
+                    dev.add_action(item["when"],
+                                   f"covert-channel shape: {item['title']}", conf)
+                    break
 
     # ── Blacklist summary first: one line per device ──
     interesting = [d for d in devices.values() if d.actions or d.contradictions or d.name]
