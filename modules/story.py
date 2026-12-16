@@ -205,6 +205,27 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     dns_questions = {}       # (client, server, id, qname) -> time
     dns_answers = defaultdict(list)  # key -> [(time, mac, server, answers, ttl)]
     dhcp_servers = defaultdict(dict)  # xid -> {mac: (ip, time, msg_type)}
+    # Simplified (user/teacher) view data: domains each IP goes to
+    # (DNS questions, HTTP Host, TLS SNI) and cleartext credentials.
+    domains_by_ip = defaultdict(Counter)
+    plain_credentials = []
+    attack_events = []  # (attack, from_ip, to_label) for SIMPLIFIED
+
+    def _domain_of(name):
+        name = (name or "").strip().rstrip(".").lower().split(":")[0]
+        if not name or name.startswith("_") or \
+                name.endswith(".in-addr.arpa") or \
+                name.endswith(".ip6.arpa"):
+            return ""
+        labels = [p for p in name.split(".") if p]
+        if len(labels) < 2 or all(p.isdigit() for p in labels):
+            return ""
+        return ".".join(labels[-2:])
+
+    def _note_domain(ip, name):
+        domain = _domain_of(name)
+        if ip and domain:
+            domains_by_ip[ip][domain] += 1
     # What the engine does not translate is counted, never silently dropped.
     untranslated = Counter()
     proto_events = []  # (when, mac, src, dst, proto, status, detail, client)
@@ -218,8 +239,44 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     rtp_candidates = {}   # flow key -> [packet dicts], shape only so far
     sdp_announced = set()  # (ip, port) announced in SIP/SDP bodies
     _flag_re = re.compile(rb"[A-Za-z][A-Za-z0-9_]{1,30}\{[A-Za-z0-9_.\-!]{3,120}\}")
-    _keyword_re = re.compile(rb"(?i)flag|secret|hidden|credential|private[_ ]key")
+    # Word boundaries matter: "flags=0x204" in an Apple mDNS TXT
+    # record and "Secretara" in an LLDP system name are normal
+    # protocol content, not a sensitive keyword.
+    _keyword_re = re.compile(
+        rb"(?i)(?:\bflag\b|flag\{|\bsecret\b|\bhidden\b|"
+        rb"\bcredentials?\b|private[_ ]key)")
     _text_re = re.compile(rb"[ -~]{24,}")
+    # Known protocols whose normal content (names, TXT records,
+    # markers) is not anomalous text: mDNS, LLMNR, NBNS, SSDP,
+    # STUN/TURN, IGMP, LLDP and friends. A plausible complete flag
+    # token there would still be shown; keywords/sentences are not.
+    _known_anomaly_protos = {
+        "UDP/5353", "TCP/5353", "UDP/5355", "UDP/137", "UDP/138",
+        "UDP/1900", "TCP/1900", "UDP/3702", "UDP/3478", "TCP/3478",
+        "UDP/5349", "TCP/5349", "UDP/57621", "IP protocol 2",
+        "IP protocol 89", "IP protocol 112", "ethertype 0x88cc",
+        "ethertype 0x8809", "ethertype 0x888e", "ethertype 0x88e1"}
+
+    def _plausible_flag_token(token):
+        m = re.fullmatch(
+            rb"([A-Za-z][A-Za-z0-9_]{1,30})\{([A-Za-z0-9_.\-!]{3,120})\}",
+            token)
+        if not m:
+            return False
+        prefix = m.group(1).decode("utf-8", "replace")
+        body = m.group(2).decode("utf-8", "replace")
+        # Random ciphertext spells c6{PT2} by chance; a planted flag
+        # has a sane name and a body with structure.
+        if len(prefix) < 3 or len(body) < 8:
+            return False
+        if re.search(r"[a-z][A-Z]", prefix):
+            return False
+        if re.fullmatch(r"[0-9a-fA-F]{16,}", body):
+            return True
+        if "_" in body or "-" in body:
+            return True
+        return any(c.isdigit() for c in body) and not re.search(
+            r"[a-z][A-Z]|[A-Z][a-z][A-Z]", body)
 
     all_frames = []
     for fr in iter_frames(packets):
@@ -269,6 +326,12 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                 dev.syn_ports[fr.tcp_dport] += 1
             if fr.payload_len and fr.tcp_dport == 443 and src_mac:
                 tls_events[(src_mac, fr.ip_src, fr.ip_dst)].append(when)
+                if fr.payload[:1] == b"\x16":
+                    try:
+                        from modules.protocol_story import _tls_sni
+                        _note_domain(fr.ip_src, _tls_sni(fr.payload))
+                    except Exception:
+                        pass
             if fr.payload and (fr.tcp_sport in CLEARTEXT_PORTS
                                or fr.tcp_dport in CLEARTEXT_PORTS):
                 key = tuple(sorted([(fr.ip_src, fr.tcp_sport),
@@ -282,6 +345,7 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         if fr.ip_src and fr.udp_sport >= 0:
             if fr.udp_dport == 53 and fr.dns_qname and src_mac:
                 dns_by_device[src_mac].append((when, fr.dns_qname, fr.ip_dst))
+                _note_domain(fr.ip_src, fr.dns_qname)
                 dns_questions[(fr.ip_src, fr.ip_dst, fr.dns_id,
                                fr.dns_qname.lower())] = when
             if fr.udp_sport == 53 and fr.dns_qr == 1 and fr.dns_qname and src_mac:
@@ -311,12 +375,23 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         proto_counts[proto_key] += 1
         if fr.payload and len(fr.payload) >= 8:
             hit = _flag_re.search(fr.payload)
+            if hit and not _plausible_flag_token(hit.group(0)):
+                hit = None
+            # A flag-shaped token inside a TLS record is ciphertext
+            # spelling it by chance, never an affirmed flag.
+            _tls_record = proto_key == "TCP/443" and \
+                len(fr.payload) >= 5 and fr.payload[0] in (20, 21, 22, 23) \
+                and fr.payload[1] == 3 and fr.payload[2] <= 4
+            if _tls_record:
+                hit = None
             cleartext = proto_key in ("TCP/80", "TCP/25", "TCP/21", "TCP/23",
                                       "TCP/110", "TCP/143", "TCP/443")
             printable = sum(1 for b in fr.payload[:512]
                             if 32 <= b < 127 or b in (9, 10, 13)) / max(1, min(len(fr.payload), 512))
             bulk_binary = len(fr.payload) > 512 and printable < 0.85
-            keyword = None if hit or cleartext or bulk_binary else _keyword_re.search(fr.payload)
+            keyword = None if hit or cleartext or bulk_binary or \
+                _tls_record or proto_key in _known_anomaly_protos \
+                else _keyword_re.search(fr.payload)
             if hit or keyword:
                 start = max(0, (hit or keyword).start() - 24)
                 snippet = _clean(_decode(fr.payload[start:start + 160]))
@@ -325,7 +400,9 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                      fr.ip_dst or fr.ip6_dst, snippet.strip(),
                      "flag-shaped token" if hit else "sensitive keyword"))
             elif proto_key not in ("TCP/80", "TCP/25", "TCP/21", "TCP/23",
-                                   "TCP/110", "TCP/143", "TCP/443"):
+                                   "TCP/110", "TCP/143", "TCP/443") and \
+                    proto_key not in _known_anomaly_protos and \
+                    not _tls_record:
                 text_hit = _text_re.search(fr.payload)
                 if text_hit and b" " in text_hit.group(0):
                     anomaly_candidates.append(
@@ -517,6 +594,17 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         server_text = _clean(_decode(b"".join(s["data"] for s in server_segments)))
 
         if proto == "SMTP":
+            for token in re.findall(r"(?im)^AUTH PLAIN[ \t]+(\S+)",
+                                    client_text):
+                try:
+                    parts = base64.b64decode(token).split(b"\x00")
+                    if len(parts) >= 3:
+                        plain_credentials.append((
+                            "SMTP", parts[-2].decode("utf-8", "replace"),
+                            parts[-1].decode("utf-8", "replace"),
+                            client_ip, server_ip))
+                except Exception:
+                    pass
             mail = _parse_mail_stream(client_text)
             mail.update({"time": when, "client_ip": client_ip, "client_mac": client_mac,
                          "server_ip": server_ip})
@@ -534,6 +622,12 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             users = re.findall(r"(?m)^USER[ \t]+(\S+)", client_text)
             passwords = re.findall(r"(?m)^PASS[ \t]+(\S+)", client_text)
             empty_pass = bool(re.search(r"(?m)^PASS[ \t]*\r?$", client_text))
+            for user, password in zip(users, passwords):
+                plain_credentials.append(
+                    ("FTP", user, password, client_ip, server_ip))
+            if users and empty_pass and not passwords:
+                plain_credentials.append(
+                    ("FTP", users[-1], "(empty)", client_ip, server_ip))
             retrs = re.findall(r"(?m)^RETR[ \t]+(\S+)", client_text)
             stors = re.findall(r"(?m)^STOR[ \t]+(\S+)", client_text)
             failures = server_text.count("530")
@@ -596,9 +690,20 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                     user = re.search(r"(?:username|user|usuario)=([^&\s]+)", body, re.I)
                     pwd = re.search(r"(?:password|passwd|pwd|clave)=([^&\s]+)", body, re.I)
                     if user and pwd:
-                        http_creds[(client_mac, client_ip, server_ip, m.group(2))] = (when, user.group(1))
+                        http_creds[(client_mac, client_ip, server_ip, m.group(2))] = \
+                            (when, user.group(1), pwd.group(1))
         elif proto in ("POP3", "IMAP"):
             users = re.findall(r"(?:USER|LOGIN)\s+(\S+)", client_text, re.I)
+            for user, password in re.findall(
+                    r"(?im)^USER[ \t]+(\S+)\r?\nPASS[ \t]+(\S+)",
+                    client_text):
+                plain_credentials.append(
+                    (proto, user, password, client_ip, server_ip))
+            for user, password in re.findall(
+                    r"(?im)LOGIN[ \t]+\"?([^\s\"]+)\"?[ \t]+\"?([^\s\"]+)\"?",
+                    client_text):
+                plain_credentials.append(
+                    (proto, user, password, client_ip, server_ip))
             desc = f"cleartext {proto} to {server_ip}"
             if users:
                 desc += f" with user {users[-1]}"
@@ -616,6 +721,7 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     seen_http = Counter()
     first_http = {}
     for when, mac, cip, sip, method, path, host in http_requests:
+        _note_domain(cip, host)
         sig = (mac, method, path, host, sip)
         seen_http[sig] += 1
         first_http.setdefault(sig, when)
@@ -639,7 +745,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             device(mac).add_action(first_http[(mac, method, path, host, sip)],
                                    f"HTTP {method} {host}{path} to {sip}{suffix}")
 
-    for (mac, cip, sip, path), (when, user) in http_creds.items():
+    for (mac, cip, sip, path), (when, user, password) in http_creds.items():
+        plain_credentials.append(("HTTP", user, password, cip, sip))
         dev = device(mac)
         dev.add_action(when, f"sends cleartext credentials via HTTP POST {path} to {sip} "
                        f"with user {user} and password visible in the capture")
@@ -736,6 +843,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                 if decoded:
                     desc += f"; decoded ({encoding}): \"{decoded.strip()}\""
                 dev.add_action(first, desc)
+                attack_events.append(
+                    ("Data hidden in DNS names", dev.ip, domain))
                 findings.append(Finding(
                     title=f"DNS exfiltration: {dev.label()} -> {domain}",
                     description=desc + ". DNS queries carrying an encoded payload in the name; "
@@ -752,6 +861,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         if len(answers) >= 2 and len(answer_sets) >= 2:
             when = answers[0][0]
             for mac in responder_macs:
+                attack_events.append(
+                    ("Possible DNS spoofing", device(mac).ip, client))
                 device(mac).add_action(when,
                     f"contradictory DNS answers for {qname}: "
                     f"{len(answers)} answers with {len(answer_sets)} different results "
@@ -789,6 +900,9 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             desc_servers = ", ".join(f"{ip} (MAC {mac})"
                                      for mac, (ip, _, _) in sorted(servers.items()))
             for mac in servers:
+                attack_events.append(
+                    ("Possible fake address server (DHCP)",
+                     servers[mac][0], "devices asking for an address"))
                 device(mac).add_action(when,
                     f"answers DHCP for the same transaction as another server "
                     f"({desc_servers}): possible rogue DHCP or high availability",
@@ -827,6 +941,10 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             ports = ", ".join(str(p) for p in sorted(dev.syn_ports)[:12])
             dev.add_action(when, f"TCP reconnaissance: SYN to {len(dev.syn_targets)} devices "
                            f"({targets}) and {len(dev.syn_ports)} ports ({ports})")
+            attack_events.append((
+                "Scanning other devices", dev.ip,
+                next(iter(dev.syn_targets)) if len(dev.syn_targets) == 1
+                else f"{len(dev.syn_targets)} devices"))
             findings.append(Finding(
                 title=f"TCP reconnaissance: {dev.label()}",
                 description=f"SYN to {len(dev.syn_targets)} devices and {len(dev.syn_ports)} ports. "
@@ -847,6 +965,12 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             confirmed = count >= 20
             conf = Confidence.HIGH if confirmed else Confidence.MEDIUM
             word = "ARP spoofing" if confirmed else "possible ARP spoofing"
+            _from = dev.ip if dev.ip.startswith(
+                ("10.", "192.168.", "172.16.", "172.17.", "172.18.",
+                 "172.19.", "172.2", "172.30.", "172.31.")) else dev.mac
+            attack_events.append(
+                ("ARP spoofing" if confirmed else "Possible ARP spoofing",
+                 _from, claimed_ip))
             dev.add_action(dev.first_seen or 0,
                            f"{word}: announces {claimed_ip} with its own MAC "
                            f"({count} ARP announcements, IP claimed by "
@@ -1031,7 +1155,171 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     ranked = sorted(interesting,
                     key=lambda d: ({"DANGEROUS": 0, "SUSPICIOUS": 1, "NORMAL": 2}
                                    [level_and_phrase(d)[0]], d.first_seen or 0))
-    lines = ["SUMMARY - DEVICES TO WATCH",
+    # ── Simplified view: plain words, few data, small tables, for a
+    # user/teacher. The spoofing sentence names no culprit; the
+    # attacks table below says who did what to whom, aggregated so
+    # it never lists twenty rows of the same thing. ──
+    _spoof = [f for f in findings
+              if f.pattern in ("arp_spoofing", "dns_spoofing")]
+    if any(f.confidence == Confidence.HIGH for f in _spoof):
+        _spoof_line = ("Spoofing: yes. There is spoofing in this "
+                       "capture: a device pretends to be another device.")
+    elif _spoof:
+        _spoof_line = ("Spoofing: maybe. There may be spoofing in this "
+                       "capture: a device may be pretending to be "
+                       "another device.")
+    else:
+        _spoof_line = "Spoofing: no. No spoofing was seen in this capture."
+
+    def _clean_name(name):
+        name = (name or "").strip()
+        if "._" in name:  # anuchi._dosvc._tcp.local -> anuchi
+            name = name.split("._")[0]
+        if re.fullmatch(r"[0-9a-fA-F-]{36}", name):
+            return "unknown"
+        if len(name) > 24 and name.isupper():  # NBNS encoded gibberish
+            return "unknown"
+        return name[:32] if name else "unknown"
+
+    def _table(headers, rows):
+        widths = [len(h) for h in headers]
+        for row in rows:
+            for i, cell in enumerate(row):
+                widths[i] = max(widths[i], len(str(cell)))
+        def fmt(row):
+            return "  " + " | ".join(
+                str(cell).ljust(widths[i])
+                for i, cell in enumerate(row)).rstrip()
+        return [fmt(headers),
+                "  " + "-+-".join("-" * w for w in widths)] + \
+            [fmt(row) for row in rows]
+
+    _ip_dev = {}
+    for dev in devices.values():
+        if dev.ip != "?":
+            _ip_dev.setdefault(dev.ip, dev)
+
+    def _who(ip):
+        dev = _ip_dev.get(ip)
+        if dev is not None and _clean_name(dev.name) != "unknown":
+            return f"{ip} ({_clean_name(dev.name)})"
+        return ip
+
+    simplified = ["SIMPLIFIED",
+                  "The short version, in plain words. This version "
+                  "gives few, simplified data; the full detail is below.",
+                  _spoof_line, ""]
+
+    # Attacks on the network, who to whom, aggregated.
+    simplified.append("Attacks on the network:")
+    _attacks = list(dict.fromkeys(attack_events))
+    if _attacks:
+        simplified += _table(
+            ["Attack", "From", "To"],
+            [(attack, _who(src), _who(dst) if dst in _ip_dev else dst)
+             for attack, src, dst in _attacks[:10]])
+        if len(_attacks) > 10:
+            simplified.append(
+                f"  and {len(_attacks) - 10} more, in the detail below")
+    else:
+        simplified.append("  no network attacks were seen")
+    simplified.append("")
+
+    # Devices: name or unknown, IP and MAC. Watch-list order first.
+    simplified.append("Devices:")
+    _rank = {id(d): i for i, d in enumerate(ranked)}
+    _devs = sorted(devices.values(),
+                   key=lambda d: (_rank.get(id(d), len(ranked)),
+                                  d.first_seen or 0, d.mac))
+    _devs = [d for d in _devs if d.mac]
+    if _devs:
+        simplified += _table(
+            ["Name", "IP", "MAC"],
+            [(_clean_name(dev.name), dev.ip, dev.mac)
+             for dev in _devs[:25]])
+        if len(_devs) > 25:
+            simplified.append(f"  and {len(_devs) - 25} more devices")
+    else:
+        simplified.append("  no devices were seen")
+    simplified.append("")
+
+    # Users and passwords in plain sight, only if there are any.
+    simplified.append("Users and passwords in plain sight:")
+    _creds = list(dict.fromkeys(plain_credentials))
+    if _creds:
+        simplified += _table(
+            ["User", "Password", "Service", "From", "To"],
+            [(user, password, service, cip, sip)
+             for service, user, password, cip, sip in _creds[:25]])
+        if len(_creds) > 25:
+            simplified.append(f"  and {len(_creds) - 25} more")
+    else:
+        simplified.append("  none seen in plain sight")
+    simplified.append("")
+
+    # Files sent in plain sight, grouped by sender, no question.
+    simplified.append("Files sent in plain sight:")
+    try:
+        from modules.extractable import collect as _collect_files
+        _files = _collect_files(all_frames)
+    except Exception:
+        _files = []
+    if _files:
+        _by_sender = {}
+        for item in _files:
+            sender = item.get("src_ip") or "unknown"
+            name = item["name"]
+            if len(name) > 40:
+                name = name[:37] + "..."
+            _by_sender.setdefault(sender, []).append(name)
+        simplified += _table(
+            ["From", "Files"],
+            [(_who(sender), ", ".join(names[:10])
+              + (f", and {len(names) - 10} more"
+                 if len(names) > 10 else ""))
+             for sender, names in list(_by_sender.items())[:10]])
+    else:
+        simplified.append("  no files were seen in plain sight")
+    simplified.append("")
+
+    # Every IP and the sites it goes to, simplified DNS names.
+    _site_names = {
+        "google.com": "Google", "youtube.com": "YouTube",
+        "roblox.com": "Roblox", "microsoft.com": "Microsoft",
+        "apple.com": "Apple", "amazon.com": "Amazon",
+        "netflix.com": "Netflix", "spotify.com": "Spotify",
+        "whatsapp.net": "WhatsApp", "instagram.com": "Instagram",
+        "facebook.com": "Facebook", "tiktok.com": "TikTok",
+        "discord.com": "Discord", "twitch.tv": "Twitch",
+        "github.com": "GitHub", "cloudflare.com": "Cloudflare",
+        "cloudflare-dns.com": "Cloudflare DNS",
+        "tailscale.com": "Tailscale", "wikipedia.org": "Wikipedia",
+        "mozilla.org": "Mozilla", "ubuntu.com": "Ubuntu",
+        "debian.org": "Debian", "steamcommunity.com": "Steam",
+        "steampowered.com": "Steam", "epicgames.com": "Epic Games",
+        "minecraft.net": "Minecraft", "xbox.com": "Xbox",
+        "playstation.net": "PlayStation", "nintendo.com": "Nintendo",
+    }
+    simplified.append("Where each device goes:")
+    def _ip_key(ip):
+        try:
+            return tuple(int(p) for p in ip.split("."))
+        except ValueError:
+            return (999, ip)
+    if domains_by_ip:
+        rows = []
+        for ip in sorted(domains_by_ip, key=_ip_key):
+            top = [d for d, _c in domains_by_ip[ip].most_common(10)]
+            sites = [_site_names.get(d, d) for d in top]
+            more = len(domains_by_ip[ip]) - len(top)
+            rows.append((ip, ", ".join(sites)
+                         + (f", and {more} more" if more > 0 else "")))
+        simplified += _table(["IP", "Sites"], rows)
+    else:
+        simplified.append("  no sites were seen")
+    simplified.append("")
+
+    lines = simplified + ["SUMMARY - DEVICES TO WATCH",
              "One line per device. Full detail, aggregated without duplicates, follows."]
     shown_counts = Counter()
     hidden_counts = Counter()

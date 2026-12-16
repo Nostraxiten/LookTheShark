@@ -1,17 +1,19 @@
 """
 ui/presentation.py — How the analysis is presented on screen.
 
-Two presentations of the same data, chosen before the scan:
+Three presentations, chosen before the scan:
 
-- "new" (default): summary blacklist first, then the capture story
-  device by device, coverage and the rest, as one flowing report.
-- "legacy": the old separated-sections layout. Every part gets its
-  own numbered-looking block between ==== rules (summary, story,
-  emails, anomalous text, flags, covert hunt, coverage, findings,
-  MITRE, files), so each section can be found and read on its own.
+- "new" (default, super tech): everything, full technical detail:
+  simplified summary, blacklist, capture story device by device,
+  coverage and the rest, as one flowing report.
+- "legacy": the old separated-sections layout, ordered with less
+  noise. Every part gets its own block between ==== rules, so each
+  section can be found and read on its own.
+- "simplified": for a user/teacher. This version gives few,
+  simplified data: spoofing yes/no, names with IP and MAC, passwords
+  in plain sight, and where each device goes. Nothing else.
 
-Neither presentation drops data: they render the same story text and
-the same findings; the full-data Markdown keeps 100% either way.
+The full-data Markdown keeps 100% of the data in every mode.
 On narrow terminals (Termux) lines are wrapped short instead of
 being cut by the screen; long tokens such as flags or hashes are
 never broken.
@@ -19,10 +21,11 @@ never broken.
 
 import textwrap
 
-PRESENTATIONS = ("new", "legacy")
+PRESENTATIONS = ("new", "legacy", "simplified")
 
 # Story headings, in the order the story engine emits them.
 STORY_HEADINGS = (
+    "SIMPLIFIED",
     "SUMMARY - DEVICES TO WATCH",
     "CAPTURE STORY",
     "EMAILS READ IN CLEARTEXT",
@@ -38,7 +41,7 @@ _CLOSE = "-" * 64
 
 
 def normalize_presentation(value):
-    """'legacy'/'new' from user input; anything else means 'new'."""
+    """'new'/'legacy'/'simplified'; anything else means 'new'."""
     value = str(value or "").strip().lower()
     return value if value in PRESENTATIONS else "new"
 
@@ -98,7 +101,14 @@ def section_block(title, body_lines):
 def render_story(story_text, presentation="new", width=None):
     """Story text as display lines in the chosen presentation."""
     presentation = normalize_presentation(presentation)
-    if presentation == "legacy":
+    if presentation == "simplified":
+        lines = []
+        for heading, body in split_story_sections(story_text):
+            if heading == "SIMPLIFIED":
+                lines = [heading] + body
+                break
+        text = "\n".join(lines).strip() + "\n"
+    elif presentation == "legacy":
         lines = []
         for heading, body in split_story_sections(story_text):
             if not heading:
@@ -114,9 +124,11 @@ def render_story(story_text, presentation="new", width=None):
 def render_findings(findings, presentation="new", width=None):
     """Aggregated findings as display lines (legacy section / new list).
 
-    Same findings either way; legacy wraps them in their own
-    separated FINDINGS section.
+    Legacy wraps them in their own separated FINDINGS section.
+    Simplified shows none: few, simplified data only.
     """
+    if normalize_presentation(presentation) == "simplified":
+        return []
     body = []
     if not findings:
         body.append("  No findings.")
@@ -137,7 +149,10 @@ def render_findings(findings, presentation="new", width=None):
 
 
 def render_files(files_text, presentation="new", width=None):
-    """Extractable-files list; legacy gives it its own section."""
+    """Extractable-files list; legacy gives it its own section.
+    Simplified shows none unless explicitly requested elsewhere."""
+    if normalize_presentation(presentation) == "simplified":
+        return []
     if normalize_presentation(presentation) == "legacy":
         lines = section_block("EXTRACTABLE FILES",
                               files_text.splitlines())

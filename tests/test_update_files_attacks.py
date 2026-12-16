@@ -154,8 +154,12 @@ def test_blacklist_summary_first():
     from modules import story as story_mod
     text, _, _, _ = story_mod.analyze(
         "/home/hatch/workspace/user/files/donde_esta_wally.pcap")
-    head = text.splitlines()[:45]
-    assert head[0].startswith("SUMMARY")
+    # SIMPLIFIED (plain words) first, then the blacklist summary,
+    # both before the auditor detail.
+    assert text.splitlines()[0] == "SIMPLIFIED"
+    assert text.index("SIMPLIFIED") < text.index("SUMMARY - DEVICES")
+    assert text.index("SUMMARY - DEVICES") < text.index("CAPTURE STORY")
+    head = text.splitlines()[:120]
     assert any("[DANGEROUS] supposed IMPRESORA-02" in ln for ln in head)
     assert any("[NORMAL]" in ln for ln in head)
     # One summary line per device: no device repeated in the summary.

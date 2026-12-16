@@ -342,3 +342,35 @@ Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
   reales siguen confirmados. Wally flag intacta, megabench flag IPv6
   intacta (Kerberos readable con payload), lab 100k flag NTP y task2
   1 real + 3 decoys intactas. Tests 146/146.
+- Ruido covert/anómalo del spoof real (2026-12-16): ICMP de 3 paquetes
+  ya no basta (mínimo 5 fragmentos ordenables); STUN/TURN 3478 con
+  marcador tailnode, mDNS, LLDP 0x88cc e IGMP son protocolos conocidos
+  y su contenido normal no es texto anómalo ni covert; keyword con
+  límites de palabra (flags= de Apple y Secretara en LLDP fuera);
+  token flag dentro de un registro TLS cifrado no se afirma y el token
+  debe ser plausible (c6{PT2} fuera); opción IPv4 148 Router Alert de
+  IGMP no es opción rara; ARP anómalo del propio spoofing solo es
+  covert si los bytes de campo leen texto. Spoof real: sin sección
+  ANOMALOUS ni COVERT ni FLAG CANDIDATES. Wally/megabench/lab/task2 y
+  megabench duro (flag ICMP/XOR) intactas.
+- Presentación en tres modos (2026-12-16): menú en inglés super tech
+  (new, todo), legacy ordenada con menos ruido y simplified
+  usuario/profesor ("this version gives few, simplified data"); CLI
+  --presentation new|legacy|simplified. SIMPLIFIED en inglés simple
+  antes del detalle auditor: spoofing sí/quizá/no sin nombrar culpable
+  en esa frase, nombres con IP y MAC al lado (peligrosos primero),
+  usuario/contraseña en claro (FTP/HTTP/POP3/IMAP/SMTP AUTH PLAIN) y
+  abajo cada IP con los dominios a los que entra (DNS/HTTP Host/TLS
+  SNI, top 10 por IP). En modo simplified solo se muestra eso: sin
+  módulos técnicos, findings ni archivos salvo petición explícita; el
+  Markdown completo sigue guardando el 100%.
+- SIMPLIFIED con tablitas (2026-12-16, detalle por voz): todo en
+  orden y simple. Tabla de ataques en red quién→quién agregada (ARP/
+  DNS spoofing, DHCP falso, escaneo, datos ocultos en DNS; máximo 10
+  filas, sin listar 20), tabla de equipos nombre o unknown + IP + MAC
+  (nombres mDNS limpios, gibberish NBNS/UUID = unknown), tabla de
+  usuarios/contraseñas en texto plano si hay, archivos enviados en
+  claro agrupados por equipo que los envió (varios juntos, sin
+  preguntita; extractable ahora guarda origen/destino y reconoce FTP
+  pasivo), y abajo todas las IP con los sitios a los que se conectaron
+  con nombres simplificados tipo Google/YouTube/Roblox/Tailscale.
