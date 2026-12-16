@@ -1067,8 +1067,10 @@ def analyze_packets_detailed(packets):
     if covert:
         lines.append("COVERT CHANNEL HUNT")
         lines.append("Generic covert shapes: constant identifiers among "
-                     "random bytes, rare/experimental options, orderable "
-                     "fragments, distributed encoded labels. XOR is "
+                     "random bytes, rare/experimental option content, "
+                     "orderable fragments, distributed encoded labels, "
+                     "ARP/ICMP/DNS field channels and IP ID/TTL/window/"
+                     "timing channels. XOR is "
                      "decrypted only when the key appears in the capture "
                      "itself; without a key it is counted as encrypted, "
                      "never invented:")

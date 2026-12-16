@@ -33,13 +33,13 @@ class UnsupportedCapture(Exception):
 class Frame:
     __slots__ = (
         "time", "length", "eth_src", "eth_dst", "eth_type",
-        "ip_src", "ip_dst", "ip_proto", "ip_ttl", "ip_chksum", "ip_header",
+        "ip_src", "ip_dst", "ip_proto", "ip_ttl", "ip_chksum", "ip_header", "ip_id",
         "ip6_src", "ip6_dst", "ip6_next",
         "tcp_sport", "tcp_dport", "tcp_seq", "tcp_window", "tcp_flags",
         "payload", "payload_len",
         "udp_sport", "udp_dport",
-        "arp_op", "arp_hwsrc", "arp_psrc",
-        "icmp_type", "dhcp_opts", "dhcp_xid",
+        "arp_op", "arp_hwsrc", "arp_psrc", "arp_hwdst", "arp_pdst",
+        "icmp_type", "icmp_id", "icmp_seq", "option_values", "dhcp_opts", "dhcp_xid",
         "dns_id", "dns_qr", "dns_qname", "dns_answers", "options",
     )
 
@@ -52,6 +52,7 @@ class Frame:
         self.ip_proto = -1
         self.ip_ttl = 0
         self.ip_chksum = 0
+        self.ip_id = -1
         self.ip_header = b""
         self.ip6_src = self.ip6_dst = ""
         self.ip6_next = -1
@@ -62,7 +63,10 @@ class Frame:
         self.udp_sport = self.udp_dport = -1
         self.arp_op = -1
         self.arp_hwsrc = self.arp_psrc = ""
+        self.arp_hwdst = self.arp_pdst = ""
         self.icmp_type = -1
+        self.icmp_id = self.icmp_seq = -1
+        self.option_values = ()  # (kind, value, raw bytes) rare-option content
         self.dhcp_opts = None
         self.dhcp_xid = 0
         self.dns_id = -1
@@ -158,6 +162,9 @@ def _parse_dhcp(frame, data):
         value = data[offset:offset + length]
         offset += length
         codes.append(("dhcp", code))
+        if code >= 224:
+            frame.option_values = frame.option_values + (
+                ("dhcp", code, bytes(value)),)
         if code == 53 and value:
             opts["message-type"] = value[0]
         elif code == 12:
@@ -188,6 +195,9 @@ def _parse_tcp(frame, data):
             if p + 1 >= len(data) or data[p + 1] < 2:
                 break
             opts.append(("tcp", kind))
+            if kind in (253, 254):
+                frame.option_values = frame.option_values + (
+                    ("tcp", kind, bytes(data[p + 2:p + data[p + 1]])),)
             p += data[p + 1]
         frame.options = tuple(opts)
     payload = data[offset:] if 20 <= offset <= len(data) else b""
@@ -211,8 +221,10 @@ def _parse_udp(frame, data):
     if ((frame.udp_dport == 123 and frame.udp_sport > 1024) or
             (frame.udp_sport == 123 and frame.udp_dport > 1024)) \
             and len(payload) > 52:
-        ext_type = struct.unpack_from(">H", payload, 48)[0]
+        ext_type, ext_len = struct.unpack_from(">HH", payload, 48)
         frame.options = frame.options + (("ntpext", ext_type),)
+        frame.option_values = frame.option_values + (
+            ("ntpext", ext_type, bytes(payload[52:48 + ext_len])),)
 
 
 def _parse_l4(frame, proto, data):
@@ -222,6 +234,8 @@ def _parse_l4(frame, proto, data):
         _parse_udp(frame, data)
     elif proto in (1, 58) and data:
         frame.icmp_type = data[0]
+        if len(data) >= 8:
+            frame.icmp_id, frame.icmp_seq = struct.unpack_from(">HH", data, 4)
         frame.payload = data[8:8192] if len(data) > 8 else b""
         frame.payload_len = max(0, len(data) - 8)
     else:
@@ -240,6 +254,7 @@ def _parse_ip(frame, data):
         if ihl < 20 or ihl > len(data):
             return
         frame.ip_header = data[:ihl]
+        frame.ip_id = struct.unpack_from(">H", data, 4)[0]
         frame.ip_ttl = data[8]
         frame.ip_proto = data[9]
         frame.ip_chksum = struct.unpack_from(">H", data, 10)[0]
@@ -258,6 +273,8 @@ def _parse_ip(frame, data):
                 if p + 1 >= ihl or data[p + 1] < 2:
                     break
                 opts.append(("ipv4opt", kind))
+                frame.option_values = frame.option_values + (
+                    ("ipv4opt", kind, bytes(data[p + 2:p + data[p + 1]])),)
                 p += data[p + 1]
             frame.options = tuple(opts)
         frag = struct.unpack_from(">H", data, 6)[0]
@@ -288,6 +305,9 @@ def _parse_ip(frame, data):
                     # Experimental option types end in 11110 (RFC 4727)
                     if otype & 0x1F == 0x1E:
                         opts.append(("ipv6opt", otype))
+                        frame.option_values = frame.option_values + (
+                            ("ipv6opt", otype,
+                             bytes(data[p + 2:p + 2 + olen])),)
                     p += 2 + olen
                 frame.options = tuple(opts)
             proto, offset = nxt, offset + hdrlen
@@ -323,6 +343,11 @@ def parse_frame(raw, linktype, when):
             frame.arp_op = struct.unpack_from(">H", body, 6)[0]
             frame.arp_hwsrc = _mac(body[8:14])
             frame.arp_psrc = str(ipaddress.IPv4Address(body[14:18]))
+            frame.arp_hwdst = _mac(body[18:24])
+            frame.arp_pdst = str(ipaddress.IPv4Address(body[24:28]))
+            if len(body) > 28:  # padding/trailing bytes can carry data
+                frame.payload = body[28:8192]
+                frame.payload_len = len(body) - 28
         elif eth_type in (0x0800, 0x86DD):
             _parse_ip(frame, body)
         else:
@@ -491,10 +516,13 @@ def frame_from_scapy(pkt):
         frame.arp_op = pkt[ARP].op
         frame.arp_hwsrc = (pkt[ARP].hwsrc or "").lower()
         frame.arp_psrc = pkt[ARP].psrc
+        frame.arp_hwdst = (pkt[ARP].hwdst or "").lower()
+        frame.arp_pdst = pkt[ARP].pdst
     if IP in pkt:
         ip = pkt[IP]
         frame.ip_src, frame.ip_dst = ip.src, ip.dst
         frame.ip_proto, frame.ip_ttl = ip.proto, ip.ttl
+        frame.ip_id = ip.id if ip.id is not None else -1
         frame.ip_chksum = ip.chksum or 0
         try:
             probe = ip.copy()
@@ -524,6 +552,10 @@ def frame_from_scapy(pkt):
         frame.payload_len = len(frame.payload)
     if ICMP in pkt:
         frame.icmp_type = pkt[ICMP].type
+        frame.icmp_id = getattr(pkt[ICMP], "id", -1) or -1
+        frame.icmp_seq = getattr(pkt[ICMP], "seq", -1)
+        if frame.icmp_seq is None:
+            frame.icmp_seq = -1
     if DHCP in pkt:
         opts = {}
         for opt in pkt[DHCP].options:

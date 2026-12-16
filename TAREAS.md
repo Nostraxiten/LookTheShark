@@ -279,3 +279,17 @@ Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
   enseñada todavía. Zonas que aún no mira: campos ARP como canal,
   orden/reensamblado de etiquetas DNS entre identidades, contenido de
   opciones TCP, IP ID/TTL/ventana y timing como canal.
+- Caza covert de campos/cabeceras: contenido de opciones raras leído
+  verbatim y ofrecido como clave XOR (también token hex decodificado),
+  campos ARP anómalos/padding como canal, etiquetas DNS reensambladas
+  entre identidades (hex/base32/base64url), fragmentos ICMP echo con
+  identificador constante y secuencia ordenable, IP ID/TTL/ventana TCP
+  como bytes o bits LSB y timing corto/largo. XOR solo con clave en la
+  captura, continuo o reiniciado por fragmento; sin clave se cuenta
+  cifrado sin clave. Frames retienen ip_id, arp_hwdst/pdst, icmp id/seq
+  y option_values.
+- Monstruo hard con caza de campos: señala ICMP id constante 0xcafe
+  seq 0..12 entre 125.034 echo y lee el contenido de la opción TCP 253;
+  con esa clave desencripta y enseña la flag. Tests 115/115.
+  Regresión: Wally intacto 3,2 s, lab 100k flag NTP 42 s, megabench
+  500k flag IPv6 en historia de 450 líneas.

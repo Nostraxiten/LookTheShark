@@ -119,3 +119,108 @@ def test_story_shows_covert_section():
     assert "COVERT CHANNEL HUNT" in text
     assert "FLAG{story_covert_ok}" in text
     assert any(f.pattern == "xor_decrypted_covert" for f in findings)
+
+
+def test_tcp_option_content_key_decrypts_icmp_fragments():
+    # Key hides as raw content of a rare TCP option; ciphertext rides
+    # as orderable ICMP echo fragments under a constant identifier,
+    # each chunk followed by ping-like padding.
+    key = b"mango-7"
+    plaintext = b"the spare key is under the mat FLAG{option_key_icmp_ok}"
+    chunks = [plaintext[i:i + 6] for i in range(0, len(plaintext), 6)]
+    packets = [frame(tcp=23825, payload=b"", when=999.0,
+                     options=(("tcp", 253),))]
+    packets[0].option_values = (("tcp", 253, key),)
+    packets[0].tcp_flags = 0x02
+    for idx, chunk in enumerate(chunks):
+        fr = frame(proto=1, when=1000 + idx,
+                   payload=xor(chunk, key) + bytes(range(0x10, 0x30)))
+        fr.icmp_type, fr.icmp_id, fr.icmp_seq = 8, 0xBEEF, idx
+        packets.append(fr)
+    # Random-ID echo noise so the constant identifier stands out.
+    for i in range(40):
+        fr = frame(proto=1, when=1100 + i, payload=urandom(32))
+        fr.icmp_type, fr.icmp_id, fr.icmp_seq = 8, 1000 + i * 37, i
+        packets.append(fr)
+    findings = hunt(packets)
+    kinds = {f["kind"] for f in findings}
+    assert "rare_option_content" in kinds
+    assert "icmp_constant_id" in kinds
+    decrypted = [f for f in findings if f["kind"] == "xor_decrypted"]
+    assert decrypted and "FLAG{option_key_icmp_ok}" in \
+        decrypted[0]["decrypted"]
+    assert "option" in decrypted[0]["evidence"]
+
+
+def test_arp_padding_channel_named():
+    packets = []
+    message = b"arp padding carries this secret text ok"
+    for i in range(6):
+        fr = frame(when=1000 + i, payload=message[i * 7:(i + 1) * 7])
+        fr.arp_op = 1
+        fr.arp_hwsrc, fr.arp_psrc = MAC, "10.0.0.5"
+        fr.arp_hwdst, fr.arp_pdst = "00:00:00:00:00:00", "10.0.0.9"
+        fr.ip_src = fr.ip_dst = ""
+        packets.append(fr)
+    findings = hunt(packets)
+    arp = [f for f in findings if f["kind"] == "arp_field_channel"]
+    assert arp and "padding" in arp[0]["detail"]
+
+
+def test_dns_labels_reassemble_across_identities():
+    plaintext = b"dns labels reassemble into this FLAG{dns_reassembly_ok}"
+    hexed = plaintext.hex()
+    packets = []
+    for i in range(0, len(hexed), 16):
+        label = hexed[i:i + 16]
+        packets.append(frame(
+            udp=53, when=1000 + i, src=f"10.0.2.{i + 1}",
+            payload=b"\x00" * 12, dns_qname=f"{label}.cdn-example.net"))
+    findings = hunt(packets)
+    done = [f for f in findings if f["kind"] == "dns_reassembled"]
+    assert done and "FLAG{dns_reassembly_ok}" in done[0]["decrypted"]
+
+
+def test_header_fields_carry_text():
+    message = b"ip id field spells this out FLAG{header_field_ok}"
+    packets = []
+    for i, byte in enumerate(message):
+        fr = frame(udp=9996, payload=b"x", when=1000 + i * 0.01)
+        fr.ip_id = 0x4000 | byte
+        fr.ip_ttl = 64
+        packets.append(fr)
+    findings = hunt(packets)
+    done = [f for f in findings if f["kind"] == "header_field_channel"]
+    assert done and "FLAG{header_field_ok}" in done[0]["decrypted"]
+
+
+def test_ttl_and_window_lsb_channels():
+    message = b"ttl bits FLAG{ttl_lsb_ok} done"
+    bits = [(byte >> shift) & 1 for byte in message
+            for shift in range(7, -1, -1)]
+    packets = []
+    for i, bit in enumerate(bits):
+        fr = frame(tcp=9995, payload=b"x", when=1000 + i * 0.01)
+        fr.ip_ttl = 64 | bit
+        fr.tcp_window = 8192 | bit
+        packets.append(fr)
+    findings = hunt(packets)
+    done = [f for f in findings if f["kind"] == "header_field_channel"]
+    assert done and any("FLAG{ttl_lsb_ok}" in f["decrypted"]
+                        for f in done)
+
+
+def test_timing_channel_spells_flag():
+    message = b"timing FLAG{timing_channel_ok} end"
+    bits = [(byte >> shift) & 1 for byte in message
+            for shift in range(7, -1, -1)]
+    packets = []
+    when = 1000.0
+    for i, bit in enumerate(bits):
+        fr = frame(udp=9994, payload=b"x", when=when)
+        packets.append(fr)
+        when += 0.30 if bit else 0.05
+    packets.append(frame(udp=9994, payload=b"x", when=when))
+    findings = hunt(packets)
+    done = [f for f in findings if f["kind"] == "timing_channel"]
+    assert done and "FLAG{timing_channel_ok}" in done[0]["decrypted"]

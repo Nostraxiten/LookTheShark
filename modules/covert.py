@@ -93,6 +93,344 @@ def _plaintext_score(data):
     return min(score, 1.5)
 
 
+
+def _readable_text(data):
+    """Return decoded text when data is convincingly readable, else ''."""
+    if not data or len(data) < 8:
+        return ""
+    if _plaintext_score(data) >= 1.0 and _printable_ratio(data) >= 0.85:
+        return data.decode("utf-8", "replace").strip()
+    return ""
+
+
+def _bits_to_bytes(bits):
+    out = bytearray()
+    for i in range(0, len(bits) - 7, 8):
+        byte = 0
+        for bit in bits[i:i + 8]:
+            byte = (byte << 1) | (bit & 1)
+        out.append(byte)
+    return bytes(out)
+
+
+def _field_decodings(values):
+    """Ways a numeric header field can carry bytes: low/high byte
+    verbatim, and one bit per packet (LSB)."""
+    yield "low byte", bytes(v & 0xFF for v in values)
+    yield "high byte", bytes((v >> 8) & 0xFF for v in values)
+    yield "LSB bits", _bits_to_bytes([v & 1 for v in values])
+    yield "LSB bits inverted", _bits_to_bytes([1 - (v & 1) for v in values])
+
+
+def _header_channels(frames, findings, key_candidates, extra_ciphertexts):
+    """Channels that hide in headers and fields, not payloads:
+    rare-option content, ARP fields, DNS label reassembly, ICMP
+    constant-ID fragments, IP ID / TTL / TCP window / timing."""
+    # Rare-option content: named, read, and offered as XOR key.
+    option_groups = {}
+    for fr in frames:
+        for kind, value, raw in getattr(fr, "option_values", ()) or ():
+            entry = option_groups.setdefault((kind, value), [])
+            if len(entry) < 64:
+                entry.append((raw, fr))
+    for (kind, value), entries in sorted(option_groups.items()):
+        contents = []
+        for raw, _fr in entries:
+            if raw and raw not in contents:
+                contents.append(raw)
+        if not contents:
+            continue
+        fr = entries[0][1]
+        proto = _proto_key(fr)
+        src, dst = fr.ip_src or fr.ip6_src, fr.ip_dst or fr.ip6_dst
+        joined = b"".join(contents)
+        text = _readable_text(joined)
+        snippet = joined[:48].decode("utf-8", "replace") \
+            if _printable_ratio(joined[:48]) >= 0.8 else joined[:24].hex()
+        findings.append({
+            "kind": "rare_option_content",
+            "title": (f"Rare {kind} option {value} content read: "
+                      f"{snippet!r} in {proto}"),
+            "detail": (f"{len(entries)} packet(s) carry {kind} option "
+                       f"{value} with {len(joined)} distinct content "
+                       f"byte(s): {snippet!r}. Option content is a "
+                       "classic place to hide a key or a fragment; it "
+                       "can also be a vendor extension. The bytes are "
+                       "shown verbatim, their meaning is not invented."
+                       + (f" Readable text: \"{text[:200]}\"." if text else "")),
+            "evidence": f"{src} -> {dst} via {proto} option {kind}/{value}",
+            "confidence": "medium" if text else "low",
+            "proto": proto, "src": src, "dst": dst, "when": fr.time,
+            "decrypted": text})
+        for raw in contents:
+            if 2 <= len(raw) <= 32:
+                key_candidates.append(
+                    (raw, f"content of rare {kind} option {value} in {proto}",
+                     proto, src, dst, fr.time))
+            for m in _TOKEN_RE.finditer(raw):
+                token = m.group(0)
+                if 4 <= len(token) <= 32:
+                    key_candidates.append(
+                        (token,
+                         f"token inside rare {kind} option {value} in {proto}",
+                         proto, src, dst, fr.time))
+                    # A hex-looking token may be the key encoded.
+                    if len(token) % 2 == 0 and \
+                            re.fullmatch(rb"[0-9a-fA-F]+", token):
+                        try:
+                            key_candidates.append(
+                                (bytes.fromhex(token.decode()),
+                                 f"hex-decoded token inside rare {kind} "
+                                 f"option {value} in {proto}",
+                                 proto, src, dst, fr.time))
+                        except ValueError:
+                            pass
+        if len(joined) >= 16 and not text:
+            extra_ciphertexts.append((proto, joined, fr))
+
+    # ARP fields as a channel.
+    arp_by_sender = defaultdict(list)
+    for fr in frames:
+        if fr.arp_op >= 0:
+            arp_by_sender[fr.eth_src or fr.arp_hwsrc].append(fr)
+    for sender, group in arp_by_sender.items():
+        anomalous = []
+        for fr in group:
+            reasons = []
+            if fr.eth_src and fr.arp_hwsrc and \
+                    fr.arp_hwsrc.lower() != fr.eth_src.lower():
+                reasons.append("sender hardware address differs from "
+                               "Ethernet source")
+            if fr.arp_op == 1 and fr.arp_hwdst not in (
+                    "", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+                reasons.append("request carries a filled target "
+                               "hardware address")
+            if fr.arp_op == 2 and fr.eth_dst and fr.arp_hwdst and \
+                    fr.arp_hwdst.lower() != fr.eth_dst.lower():
+                reasons.append("reply target hardware address differs "
+                               "from Ethernet destination")
+            for label, addr in (("sender", fr.arp_psrc),
+                                ("target", fr.arp_pdst)):
+                if addr:
+                    first = int(addr.split(".")[0])
+                    if first >= 224 or addr == "255.255.255.255":
+                        reasons.append(f"{label} protocol address {addr} "
+                                       "is multicast/reserved")
+            padding = fr.payload or b""
+            if padding and any(padding):
+                reasons.append("non-zero trailing padding after the "
+                               "28-byte ARP body")
+            if reasons:
+                anomalous.append((fr, reasons))
+        if len(anomalous) < 3:
+            continue
+        channel = bytearray()
+        for fr, _reasons in anomalous[:512]:
+            if fr.payload and any(fr.payload):
+                channel += fr.payload.rstrip(b"\x00")
+            elif fr.arp_hwdst:
+                try:
+                    channel += bytes(int(x, 16)
+                                     for x in fr.arp_hwdst.split(":"))
+                except ValueError:
+                    pass
+        fr, _reasons = anomalous[0]
+        text = _readable_text(bytes(channel))
+        all_reasons = sorted({r for _f, rs in anomalous for r in rs})
+        findings.append({
+            "kind": "arp_field_channel",
+            "title": (f"Anomalous ARP fields from {sender}: "
+                      f"{len(anomalous)} packet(s)"),
+            "detail": (f"{len(anomalous)} ARP packet(s) from {sender} "
+                       f"carry field anomalies "
+                       f"({'; '.join(all_reasons[:3])}). "
+                       "ARP address/padding fields are a known covert "
+                       "carrier; proxy ARP, clustering and broken "
+                       "stacks are the legitimate alternatives."
+                       + (f" Field bytes read as: \"{text[:200]}\"."
+                          if text else "")),
+            "evidence": (f"{sender} ARP x{len(anomalous)} "
+                         f"e.g. {fr.arp_psrc} -> {fr.arp_pdst}"),
+            "confidence": "medium" if text else "low",
+            "proto": "ARP", "src": fr.arp_psrc, "dst": fr.arp_pdst,
+            "when": fr.time, "decrypted": text})
+        if len(channel) >= 16 and not text:
+            extra_ciphertexts.append(("ARP", bytes(channel), fr))
+
+    # DNS label reassembly across identities.
+    import base64 as _b64
+    dns_by_parent = defaultdict(list)
+    for fr in frames:
+        qname = getattr(fr, "dns_qname", "") or ""
+        labels = qname.split(".")
+        if fr.udp_dport == 53 and len(labels) >= 3 and len(labels[0]) >= 8:
+            dns_by_parent[".".join(labels[-2:])].append((labels[0], fr))
+    for parent, entries in dns_by_parent.items():
+        if len(entries) < 4:
+            continue
+        labels = [label for label, _fr in entries[:2000]]
+        fr = entries[0][1]
+        decodings = {}
+        joined = "".join(labels)
+        if re.fullmatch(r"[0-9a-fA-F]+", joined) and len(joined) % 2 == 0:
+            try:
+                decodings["hexadecimal"] = bytes.fromhex(joined[:16384])
+            except ValueError:
+                pass
+        upper = joined.upper().rstrip("=")
+        if re.fullmatch(r"[A-Z2-7]+", upper):
+            try:
+                decodings["base32"] = _b64.b32decode(
+                    upper + "=" * (-len(upper) % 8))
+            except Exception:
+                pass
+        if re.fullmatch(r"[A-Za-z0-9_\-]+", joined):
+            try:
+                decodings["base64url"] = _b64.urlsafe_b64decode(
+                    joined + "=" * (-len(joined) % 4))
+            except Exception:
+                pass
+        for encoding, decoded in decodings.items():
+            text = _readable_text(decoded)
+            if text:
+                findings.append({
+                    "kind": "dns_reassembled",
+                    "title": (f"DNS labels under {parent} reassemble "
+                              f"({encoding}) into readable text"),
+                    "detail": (f"{len(labels)} encoded labels under "
+                               f"{parent}, concatenated in capture "
+                               f"order across identities and decoded "
+                               f"as {encoding}, read: \"{text[:300]}\"."),
+                    "evidence": f"*.{parent} x{len(labels)} labels",
+                    "confidence": "high", "proto": "UDP/53",
+                    "src": fr.ip_src or fr.ip6_src,
+                    "dst": fr.ip_dst or fr.ip6_dst, "when": fr.time,
+                    "decrypted": text})
+            elif len(decoded) >= 32 and _entropy(decoded[:512]) >= 5.0:
+                extra_ciphertexts.append(("UDP/53", decoded, fr))
+
+    # ICMP constant identifier + orderable sequence fragments.
+    icmp_groups = defaultdict(list)
+    icmp_total = 0
+    for fr in frames:
+        if fr.icmp_type == 8 and fr.icmp_id >= 0:
+            icmp_total += 1
+            if len(icmp_groups[fr.icmp_id]) < 256:
+                icmp_groups[fr.icmp_id].append(fr)
+    for icmp_id, group in icmp_groups.items():
+        if len(group) < 3:
+            continue
+        by_seq = {}
+        for fr in group:
+            if fr.icmp_seq >= 0 and fr.payload:
+                by_seq.setdefault(fr.icmp_seq, fr)
+        if len(by_seq) < 3:
+            continue
+        seqs = sorted(by_seq)
+        contiguous = seqs == list(range(seqs[0], seqs[0] + len(seqs)))
+        prefixes = [by_seq[s].payload[:8] for s in seqs]
+        counting = all(p == bytes((p[0] + i) & 0xFF for i in range(len(p)))
+                       for p in prefixes if p)
+        rare_id = len(group) <= max(64, icmp_total * 0.02)
+        if not contiguous or counting or not rare_id:
+            continue
+        bodies = [by_seq[s].payload for s in seqs]
+        fr = by_seq[seqs[0]]
+        findings.append({
+            "kind": "icmp_constant_id",
+            "title": (f"ICMP echo fragments under constant identifier "
+                      f"0x{icmp_id:04x}: {len(seqs)} packets in sequence"),
+            "detail": (f"{len(seqs)} ICMP echo requests share "
+                       f"identifier 0x{icmp_id:04x} with sequence "
+                       f"numbers {seqs[0]}..{seqs[-1]} in order, "
+                       f"among {icmp_total} echo requests in the "
+                       "capture, and their payload prefixes do not "
+                       "follow the standard ping counting pattern. "
+                       "That is an orderable-fragment covert shape; "
+                       "an ordinary ping process is the legitimate "
+                       "alternative."),
+            "evidence": (f"{fr.ip_src} -> {fr.ip_dst} ICMP id "
+                         f"0x{icmp_id:04x} seq {seqs[0]}..{seqs[-1]}"),
+            "confidence": "medium", "proto": "ICMP",
+            "src": fr.ip_src, "dst": fr.ip_dst, "when": fr.time,
+            "decrypted": ""})
+        extra_ciphertexts.append(("ICMP", bodies, fr))
+        key_candidates.append(
+            (struct.pack(">H", icmp_id),
+             f"constant ICMP identifier 0x{icmp_id:04x}",
+             "ICMP", fr.ip_src, fr.ip_dst, fr.time))
+
+    # Numeric header fields and timing, per flow.
+    flows = defaultdict(list)
+    for fr in frames:
+        src = fr.ip_src or fr.ip6_src
+        if src and (fr.tcp_sport >= 0 or fr.udp_sport >= 0):
+            key = (src, fr.ip_dst or fr.ip6_dst, _proto_key(fr))
+            if len(flows[key]) < 4096:
+                flows[key].append(fr)
+    for (src, dst, proto), group in flows.items():
+        if len(group) < 16:
+            continue
+        series = {}
+        ip_ids = [fr.ip_id for fr in group if fr.ip_id >= 0]
+        if len(ip_ids) >= 16 and len(set(ip_ids)) >= 8:
+            steps = [b - a for a, b in zip(ip_ids, ip_ids[1:])]
+            if not all(0 < s <= 4 for s in steps):
+                series["IP ID"] = ip_ids
+        ttls = [fr.ip_ttl for fr in group if fr.ip_ttl]
+        if len(ttls) >= 16 and len(set(ttls)) >= 2:
+            series["TTL"] = ttls
+        windows = [fr.tcp_window for fr in group if fr.tcp_sport >= 0]
+        if len(windows) >= 16 and len(set(windows)) >= 2:
+            series["TCP window"] = windows
+        for field, values in series.items():
+            for encoding, decoded in _field_decodings(values):
+                text = _readable_text(decoded)
+                if text and (len(text) >= 12 or _FLAG_RE.search(decoded)):
+                    findings.append({
+                        "kind": "header_field_channel",
+                        "title": (f"{field} field carries readable text "
+                                  f"in {proto} ({encoding})"),
+                        "detail": (f"The {field} values of "
+                                   f"{len(values)} {proto} packets "
+                                   f"{src} -> {dst}, read as "
+                                   f"{encoding}, decode to: "
+                                   f"\"{text[:300]}\". Header fields "
+                                   "that spell text are a covert "
+                                   "channel, not stack behaviour."),
+                        "evidence": f"{src} -> {dst} via {proto} {field}",
+                        "confidence": "high", "proto": proto,
+                        "src": src, "dst": dst, "when": group[0].time,
+                        "decrypted": text})
+                    break
+        times = sorted(fr.time for fr in group)
+        deltas = [b - a for a, b in zip(times, times[1:]) if b > a]
+        if len(deltas) >= 64:
+            low, high = min(deltas), max(deltas)
+            if low > 0 and high >= low * 2:
+                threshold = (low + high) / 2
+                bits = [1 if d > threshold else 0 for d in deltas]
+                for label, decoded in (
+                        ("short/long gaps", _bits_to_bytes(bits)),
+                        ("short/long gaps inverted",
+                         _bits_to_bytes([1 - b for b in bits]))):
+                    text = _readable_text(decoded)
+                    if text and _FLAG_RE.search(decoded):
+                        findings.append({
+                            "kind": "timing_channel",
+                            "title": (f"Timing channel in {proto}: "
+                                      "inter-arrival gaps spell text"),
+                            "detail": (f"{len(deltas)} inter-arrival "
+                                       f"gaps {src} -> {dst} via "
+                                       f"{proto}, read as {label}, "
+                                       f"decode to: \"{text[:300]}\"."),
+                            "evidence": f"{src} -> {dst} via {proto} timing",
+                            "confidence": "high", "proto": proto,
+                            "src": src, "dst": dst,
+                            "when": group[0].time, "decrypted": text})
+                        break
+
+
 def hunt(frames, max_groups=400, sample_per_group=200):
     """Return list of covert findings (dicts), evidence first.
 
@@ -146,6 +484,9 @@ def hunt(frames, max_groups=400, sample_per_group=200):
                 key_candidates.append(
                     (key, f"labelled key in {proto} payload from {src}",
                      proto, src, dst, fr.time))
+
+    extra_ciphertexts = []
+    _header_channels(frames, findings, key_candidates, extra_ciphertexts)
 
     for (proto, family), count in rare_options.most_common(20):
         when, src, dst, examples = rare_option_evidence[(proto, family)]
@@ -384,6 +725,7 @@ def hunt(frames, max_groups=400, sample_per_group=200):
             # Key may restart at every fragment.
             ciphertexts.append((f["proto"], f["_fragment_bodies"], None))
     ciphertexts.extend(dns_ciphertexts)
+    ciphertexts.extend(extra_ciphertexts)
     seen_keys = set()
     for key, key_evidence, kproto, ksrc, kdst, kwhen in key_candidates:
         if key in seen_keys or not key:
@@ -396,9 +738,12 @@ def hunt(frames, max_groups=400, sample_per_group=200):
                 # length (noise/padding tails after each chunk).
                 variants = [b"".join(_xor(body, key) for body in data)]
                 max_len = max(len(body) for body in data)
-                for cut in range(8, max_len):
+                for cut in range(2, max_len):
                     variants.append(b"".join(
                         _xor(body[:cut], key) for body in data))
+                    # Or the key stream continues across fragments.
+                    variants.append(_xor(
+                        b"".join(body[:cut] for body in data), key))
                 for plain in variants:
                     # Tie-break towards the longer readable text.
                     score = _plaintext_score(plain) + min(len(plain), 500) / 10000
@@ -419,6 +764,9 @@ def hunt(frames, max_groups=400, sample_per_group=200):
         if best and best[0] >= 1.0 and _printable_ratio(best[2]) >= 0.85:
             score, proto, plain, fr = best
             text = plain.decode("utf-8", "replace").strip()
+            # Drop non-printable tail bytes (padding after the text).
+            text = "".join(c for c in text
+                           if c.isprintable() or c in "\t\n").strip()
             src = (fr.ip_src or fr.ip6_src) if fr else ksrc
             dst = (fr.ip_dst or fr.ip6_dst) if fr else kdst
             when = fr.time if fr else kwhen
@@ -459,8 +807,11 @@ def hunt(frames, max_groups=400, sample_per_group=200):
     for f in findings:
         f.pop("_reassembled", None)
         f.pop("_fragment_bodies", None)
-    order = {"xor_decrypted": 0, "constant_identifier": 1,
-             "covert_dns_distributed": 2, "orderable_fragments": 3,
-             "rare_option": 4, "encrypted_no_key": 5}
+    order = {"xor_decrypted": 0, "dns_reassembled": 1,
+             "header_field_channel": 1, "timing_channel": 1,
+             "icmp_constant_id": 2, "constant_identifier": 2,
+             "covert_dns_distributed": 3, "orderable_fragments": 3,
+             "arp_field_channel": 4, "rare_option_content": 4,
+             "rare_option": 5, "encrypted_no_key": 6}
     findings.sort(key=lambda f: (order.get(f["kind"], 9), f["when"]))
     return findings
