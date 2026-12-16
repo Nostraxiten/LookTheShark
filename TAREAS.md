@@ -272,3 +272,10 @@ Limitaciones arregladas + recortador/gigante + covert 2026-12-16:
   cifrado sin clave. Tests sintéticos propios tests/test_covert.py.
 - Tests 109/109. Regresión historia: Wally 343 líneas, lab 321 con
   flag NTP, megabench 450 con flag IPv6.
+- Monstruo hard con caza covert: 158 s pared, 423 líneas, sintético
+  80/100. Ve: etiquetas DNS codificadas distribuidas bajo lab.test
+  (3.610 únicas largas en muestra), 1 opción TCP experimental 253
+  solitaria, payloads ICMP cifrados sin clave en la captura. Sin flag
+  enseñada todavía. Zonas que aún no mira: campos ARP como canal,
+  orden/reensamblado de etiquetas DNS entre identidades, contenido de
+  opciones TCP, IP ID/TTL/ventana y timing como canal.
