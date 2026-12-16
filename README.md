@@ -15,7 +15,7 @@
 
 ## Overview
 
-**LookingTheShark** is a network digital forensics (DFIR) analysis framework designed to automate the transformation of raw traffic captures (.pcap and .pcapng files) into structured, readable reports.
+**LookTheShark** is a network digital forensics (DFIR) analysis framework designed to automate the transformation of raw traffic captures (.pcap and .pcapng files) into structured, readable reports.
 
 The tool reads network packets, reconstructs sessions, maps anomalous behavior against MITRE ATT&CK framework techniques, and provides a comparison (diff) engine to contrast baseline behavior captures against potential security incidents.
 
