@@ -159,7 +159,9 @@ def test_blacklist_summary_first():
     assert text.splitlines()[0] == "SIMPLIFIED"
     assert text.index("SIMPLIFIED") < text.index("SUMMARY - DEVICES")
     assert text.index("SUMMARY - DEVICES") < text.index("CAPTURE STORY")
-    head = text.splitlines()[:120]
+    # Simplified now lists every domain, so the summary sits after
+    # it; check the summary section itself, before the story.
+    head = text.split("CAPTURE STORY")[0].splitlines()
     assert any("[DANGEROUS] supposed IMPRESORA-02" in ln for ln in head)
     assert any("[NORMAL]" in ln for ln in head)
     # One summary line per device: no device repeated in the summary.

@@ -173,5 +173,9 @@ def build_full_markdown(out_path, findings_raw, config, capture_info,
     return out_path, packet_count
 
 
-def full_report_path(config):
-    return f"{config.get('output_base', 'report_capture')}-full.md"
+def full_report_path(config, capture_info=None):
+    """Numbered full-data Markdown next to the trimmed report:
+    reports/<pcap-name>/<pcap-name>-001-full.md by default."""
+    from modules.report_builder import numbered_report_base
+    base = numbered_report_base(config, capture_info or {})
+    return f"{base}-full.md"

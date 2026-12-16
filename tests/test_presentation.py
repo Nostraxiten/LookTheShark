@@ -15,7 +15,7 @@ WALLY = os.environ.get(
     os.path.expanduser("~/workspace/user/files/donde_esta_wally.pcap"))
 
 STORY = """SIMPLIFIED
-The short version, in plain words. This version gives few, simplified data; the full detail is below.
+The short version, in plain words. This version gives few, simplified data; the full detail is saved in the report file, not shown here.
 Spoofing: yes. There is spoofing in this capture: a device pretends to be another device.
 
 Attacks on the network:

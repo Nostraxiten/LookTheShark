@@ -6,6 +6,7 @@ Forensic translator for network captures.
 Flow: Banner → Parsing (pyshark) → Module execution → Report.
 """
 
+import io
 import os
 import sys
 import argparse
@@ -113,6 +114,13 @@ def load_capture(filepath: str, console: Console, progress=None, task_id=None) -
                         status=f"{len(packets)} packets - {len(packets)/elapsed:.0f}/s")
     return packets
 
+def _quiet_console() -> Console:
+    """A console that swallows output: simplified mode runs the full
+    scan for the report file, but the screen shows only the simple
+    version, never the technical modules vomiting findings."""
+    return Console(file=io.StringIO(), width=120)
+
+
 def load_json(filepath: str, console: Console) -> dict:
     if not filepath: return {}
     try:
@@ -177,28 +185,23 @@ def run_analysis(
             progress.print("  [bold red][FAIL] The capture could not be analysed. No empty report will be generated.[/]")
             return [], {}
 
-        if normalize_presentation(
-                config.get("presentation", "new")) == "simplified":
-            # User/teacher version: few, simplified data only. The
-            # technical modules and their noise do not run; the
-            # full-data Markdown still keeps everything the story
-            # engine derived.
-            shared = config.get("shared_capture")
-            capture_info = {"name": os.path.basename(pcap_path),
-                            "packets": len(shared.packets) if shared else "?",
-                            "duration": "Unknown", "path": pcap_path,
-                            "synthetic_assessment": config.get("synthetic_assessment")}
-            config["capture_info"] = capture_info
-            config["findings_raw"] = raw_findings() or list(all_findings)
-            return all_findings, capture_info
+        # Simplified is a screen presentation, not a smaller scan:
+        # the full analysis still runs exactly as in super tech so
+        # the saved reports are the complete original scan. Only
+        # the screen is simple; module output goes to a quiet
+        # console and the full-data Markdown is saved, not printed.
+        _simplified = normalize_presentation(
+            config.get("presentation", "new")) == "simplified"
+        _module_console = _quiet_console() if _simplified else console
 
-        packets = load_capture(pcap_path, console, progress, parse_task)
+        packets = load_capture(pcap_path, _module_console, progress, parse_task)
         if not packets:
-            progress.print("  [bold yellow][!] Limited mode: tshark not found. "
-                           "Story, synthetic check, covert hunt, flags and the "
-                           "full-data Markdown still run on the built-in engine. "
-                           "tshark-backed modules are skipped, not silent. "
-                           "Install tshark (Wireshark) for better precision.[/]")
+            if not _simplified:
+                progress.print("  [bold yellow][!] Limited mode: tshark not found. "
+                               "Story, synthetic check, covert hunt, flags and the "
+                               "full-data Markdown still run on the built-in engine. "
+                               "tshark-backed modules are skipped, not silent. "
+                               "Install tshark (Wireshark) for better precision.[/]")
             shared = config.get("shared_capture")
             capture_info = {"name": os.path.basename(pcap_path),
                             "packets": len(shared.packets) if shared else "no tshark",
@@ -239,8 +242,9 @@ def run_analysis(
             config["buckets"] = config["shared_capture"].buckets
         config["capture_info"] = capture_info
 
-        progress.print(f"  [bold cyan][~] Capture loaded:[/] {capture_info['name']} ({len(packets)} pkts, {duration})")
-        progress.print(SEPARATOR)
+        if not _simplified:
+            progress.print(f"  [bold cyan][~] Capture loaded:[/] {capture_info['name']} ({len(packets)} pkts, {duration})")
+            progress.print(SEPARATOR)
 
         modules_to_run = [m for m in selected_modules if m not in ("mitre", "diff")]
 
@@ -252,7 +256,7 @@ def run_analysis(
                 if tool and tool["fn"]:
                     progress.update(mod_task, description=f"[cyan]Module: {tool['name']}", status=f"{modules_to_run.index(mod_id)}/{len(modules_to_run)}")
                     try:
-                        findings = tool["fn"](packets, config, console)
+                        findings = tool["fn"](packets, config, _module_console)
                         if findings:
                             all_findings.extend(findings)
                     except Exception as e:
@@ -274,7 +278,7 @@ def run_analysis(
         if "mitre" in selected_modules or config.get("mitre_mode"):
             mitre_task = progress.add_task("[cyan]Mapping MITRE ATT&CK...", total=None, status="")
             config["mitre_mode"] = True
-            modules.mitre_mapping.run(all_findings, config, console)
+            modules.mitre_mapping.run(all_findings, config, _module_console)
             progress.update(mitre_task, total=1, completed=1, description="[green]MITRE mapped[/]", status="")
 
     return all_findings, capture_info
@@ -343,7 +347,9 @@ def main():
     parser.add_argument("--format", default="md", help="md,json,html (comma-combinable)")
     parser.add_argument("--mitre", action="store_true", help="Enable MITRE ATT&CK mapping")
     parser.add_argument("--diff", nargs=2, help="Compare two captures (pcap_before pcap_after)")
-    parser.add_argument("--output", help="Base path for generated report (without extension)")
+    parser.add_argument("--output", help="Base path for generated report (without extension); "
+                                         "reports are numbered and never overwritten. "
+                                         "Default: reports/<pcap-name>/<pcap-name>-001")
     parser.add_argument("--color", action="store_true", help="Force ANSI colors")
     parser.add_argument("--menu", action="store_true", help="Interactive menu mode")
     parser.add_argument("--treat-as-real", action="store_true",
@@ -395,6 +401,7 @@ def main():
         "anonymize": args.anonymize,
         "format": args.format,
         "output_base": args.output or "report_capture",
+        "output_explicit": bool(args.output),
         "full_report": not args.no_full_report,
         "presentation": normalize_presentation(args.presentation),
     }
@@ -433,6 +440,7 @@ def main():
             # In interactive mode, ask for report name
             from ui.menu import prompt_output_path
             config["output_base"] = prompt_output_path(console, export_fmt, os.path.splitext(os.path.basename(pcap_path))[0])
+            config["output_explicit"] = True
         else:
             config["format"] = ""
 

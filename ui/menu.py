@@ -241,9 +241,15 @@ def prompt_export_format(console: Console) -> Optional[str]:
 
 
 def prompt_output_path(console: Console, formats: str, base_name: str) -> str:
-    """Suggests an output path and allows the user to change it."""
-    default = f"report_{base_name}"
-    console.print(f"  [dim]Report base name (without extension):[/]")
+    """Suggests an output path and allows the user to change it.
+
+    Default is the managed layout reports/<pcap-name>/<pcap-name>;
+    the run number (-001, -002, ...) is added automatically and
+    previous reports are never overwritten.
+    """
+    default = f"reports/{base_name}/{base_name}"
+    console.print(f"  [dim]Report base path (numbered automatically, "
+                  f"never overwritten):[/]")
 
     try:
         name = Prompt.ask("  [bold cyan]Report[/]", console=console, default=default)
