@@ -196,6 +196,10 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     streams = defaultdict(list)
     dns_by_device = defaultdict(list)
     arp_owners = defaultdict(Counter)
+    arp_requests = defaultdict(list)  # mac -> [(when, psrc, pdst)]
+    slammer_hits = []  # (when, mac, src, dst) SQL Slammer shape
+    frag_ranges = {}   # (src,dst,id,proto) -> [(start,end)]
+    teardrop_hits = []  # (when, mac, src, dst) overlapping fragments
     seen_telnet = set()
     http_requests = []
     tls_events = defaultdict(list)   # (src_mac, src, dst) -> [times]
@@ -229,6 +233,7 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     # What the engine does not translate is counted, never silently dropped.
     untranslated = Counter()
     proto_events = []  # (when, mac, src, dst, proto, status, detail, client)
+    proto_event_flows = []  # flow_key per proto_event, same order
     coverage = {}      # proto -> [packets, status, examples, devices]
     coverage_events = []  # (info, src_mac, flow_key); aggregated after
     # the pass, once it is known which flows a payload/response confirmed
@@ -317,6 +322,33 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             dev = device(fr.arp_hwsrc)
             dev.arp_claims[fr.arp_psrc] += 1
             arp_owners[fr.arp_psrc][fr.arp_hwsrc.lower()] += 1
+            if fr.arp_op == 1:
+                arp_requests[fr.arp_hwsrc.lower()].append(
+                    (when, fr.arp_psrc, fr.arp_pdst))
+        # SQL Slammer shape: one 376-byte UDP datagram to the SQL
+        # Server Resolution Service (1434), first byte 0x04 and a
+        # long run of padding. That exact shape is the worm, not a
+        # normal monitor query (those are a few bytes).
+        if fr.udp_dport == 1434 and fr.payload and \
+                len(fr.payload) == 376 and fr.payload[0] == 0x04:
+            slammer_hits.append((when, src_mac, fr.ip_src, fr.ip_dst))
+
+        # Overlapping IP fragments (teardrop shape): two fragments of
+        # the same datagram covering the same bytes. Retransmissions
+        # repeat the identical range; overlap with a different range
+        # is the crash/exploit shape.
+        if fr.ip_src and fr.ip_payload and (fr.ip_frag_more or
+                                            fr.ip_frag_offset):
+            _key = (fr.ip_src, fr.ip_dst, fr.ip_id, fr.ip_proto)
+            _start = fr.ip_frag_offset
+            _end = _start + len(fr.ip_payload)
+            for (_s0, _e0) in frag_ranges.get(_key, []):
+                if (_s0, _e0) != (_start, _end) and _start < _e0 \
+                        and _s0 < _end:
+                    teardrop_hits.append((when, src_mac, fr.ip_src,
+                                          fr.ip_dst))
+                    break
+            frag_ranges.setdefault(_key, []).append((_start, _end))
 
         if fr.ip_src and fr.tcp_sport >= 0:
             if fr.tcp_flags & 0x02 and not (fr.tcp_flags & 0x10) and src_mac:
@@ -425,7 +457,11 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         info = _classify(fr)
         src_ip = fr.ip_src or fr.ip6_src
         dst_ip = fr.ip_dst or fr.ip6_dst
-        if info and src_ip:
+        if info and (src_ip or fr.eth_type in (0x88CC, 0x8809, 0x888E,
+                                               0x8847, 0x8848, 0x9000)
+                     or (fr.eth_type <= 1500 and fr.payload[:3] == b"BB\x03")):
+            src_ip = src_ip or src_mac
+            dst_ip = dst_ip or fr.eth_dst
             if fr.tcp_sport >= 0:
                 flow_key = ("tcp", tuple(sorted(
                     [(src_ip, fr.tcp_sport), (dst_ip, fr.tcp_dport)])),
@@ -437,7 +473,7 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             else:
                 flow_key = ("ip", tuple(sorted([src_ip, dst_ip])),
                             info["proto"], info.get("service_port"))
-            coverage_events.append((info, src_mac, flow_key))
+            coverage_events.append((info, src_mac or src_ip, flow_key))
             display = info["proto"] if info.get("valid", True) \
                 else f"{info['proto']} (malformed)"
             if info.get("probe"):
@@ -445,13 +481,14 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             if fr.payload_len:
                 proto_events.append((when, src_mac, src_ip, dst_ip, display,
                                      info["status"], info["detail"], info["client"]))
+                proto_event_flows.append(flow_key)
             inner = info.get("inner")
             if inner:
                 inner_src = inner.get("src") or src_ip
                 inner_dst = inner.get("dst") or dst_ip
                 inner_key = ("inner", tuple(sorted([inner_src, inner_dst])),
                              inner["proto"], inner.get("service_port"))
-                coverage_events.append((inner, src_mac, inner_key))
+                coverage_events.append((inner, src_mac or src_ip, inner_key))
                 idisplay = inner["proto"] if inner.get("valid", True) \
                     else f"{inner['proto']} (malformed)"
                 if inner.get("probe"):
@@ -461,6 +498,7 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                      inner["status"],
                      f"inside {info['proto']} tunnel: {inner['detail']}",
                      inner.get("client", True)))
+                proto_event_flows.append(inner_key)
         elif src_ip and fr.udp_sport >= 0 and fr.payload and \
                 len(fr.payload) >= 12 and fr.payload[0] >> 6 == 2:
             # RTP/RTCP-shaped dynamic UDP: shape alone claims nothing.
@@ -504,6 +542,19 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             display = f"{info['proto']} (probe only)"
             status = info["status"]
             detail = info["detail"]
+        elif not info.get("valid", True) and \
+                flow_key in _payload_flows and flow_key[0] == "tcp":
+            # A TCP segment from the middle of a message in a flow
+            # that already proved the protocol with valid payload is
+            # a continuation, not a malformed message start. Real
+            # SMB/LDAP/MySQL/SSH flows segment like this constantly;
+            # judging each segment as a header invents malformed
+            # traffic that is not there.
+            display = info["proto"]
+            status = "counted"
+            detail = (f"continuation segment of a confirmed "
+                      f"{info['proto']} flow; counted, not judged "
+                      "as a message start")
         elif not info.get("valid", True):
             display = f"{info['proto']} (malformed)"
             status = info["status"]
@@ -568,8 +619,23 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             proto_events.append((first["when"], first["mac"], src_ip, dst_ip,
                                  proto, "counted",
                                  detail + f" (x{len(pkts)})", True))
+            proto_event_flows.append(("udp", (), proto, None))
         else:
             untranslated["UDP ephemeral ports (RTP-shaped, unconfirmed)"] += len(pkts)
+
+    # Same continuation rule for the story actions themselves.
+    proto_events = [
+        (when, mac, src, dst, proto.replace(" (malformed)", ""),
+         "counted",
+         f"continuation segment of a confirmed "
+         f"{proto.replace(' (malformed)', '')} flow; counted, "
+         "not judged as a message start", client)
+        if proto.endswith(" (malformed)") and flow in _payload_flows
+        and flow[0] == "tcp" else
+        (when, mac, src, dst, proto, status, detail, client)
+        for (when, mac, src, dst, proto, status, detail, client), flow
+        in zip(proto_events, proto_event_flows)
+    ] if len(proto_event_flows) == len(proto_events) else proto_events
 
     findings = []
     mails = []
@@ -827,8 +893,23 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             labels = qname.split(".")
             if len(labels) >= 3:
                 by_domain[".".join(labels[-2:])].append((when, labels[:-2], qname))
+        def _looks_encoded(label):
+            # Encoded payload labels are one unbroken token (hex,
+            # base32/64). ISP reverse hostnames such as
+            # host86-128-100-24 or adsl-68-95-198-126 are long and
+            # full of dashes and an embedded IP: they are names a
+            # provider gave a customer line, not exfiltration.
+            if len(label) < 16 or "-" in label or "_" in label:
+                return False
+            if not label.isalnum():
+                return False
+            return len(set(label.lower())) >= 8
+
         for domain, items in by_domain.items():
-            long_labels = [it for it in items if max(len(l) for l in it[1]) >= 16]
+            if domain in ("in-addr.arpa", "ip6.arpa"):
+                continue
+            long_labels = [it for it in items
+                           if any(_looks_encoded(l) for l in it[1])]
             unique_long = {it[2] for it in long_labels}
             if len(long_labels) >= 3 and len(unique_long) >= 3:
                 payload_labels = []
@@ -998,6 +1079,82 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                            f"SNMP queries to {len(dev.snmp_targets)}: monitoring pattern, "
                            "expected activity, not proof of intrusion",
                            Confidence.MEDIUM)
+
+    # ── ARP request storm / scanning ──
+    # Hundreds of who-has requests from one MAC to hundreds of
+    # targets in seconds is a storm or a sweep, not address
+    # resolution. Normal ARP asks for a handful of neighbours.
+    for mac, reqs in arp_requests.items():
+        targets = {pdst for _w, _ps, pdst in reqs}
+        span = max(w for w, _ps, _pd in reqs) - min(
+            w for w, _ps, _pd in reqs) if reqs else 0
+        rate = len(reqs) / span if span > 0 else float(len(reqs))
+        if len(reqs) >= 100 and len(targets) >= 50 and rate >= 5:
+            dev = device(mac)
+            when = min(w for w, _ps, _pd in reqs)
+            desc = (f"ARP request storm: {len(reqs)} who-has requests "
+                    f"to {len(targets)} targets in {span:.0f} seconds "
+                    f"({rate:.0f}/s) from one MAC")
+            dev.add_action(when, desc, Confidence.HIGH)
+            attack_events.append(
+                ("ARP storm / network sweep", dev.ip or mac,
+                 f"{len(targets)} targets"))
+            findings.append(Finding(
+                title=f"ARP request storm: {dev.label()}",
+                description=desc + ". That rate floods the broadcast "
+                "domain and maps the network; legitimate resolution "
+                "does not ask hundreds of strangers at once.",
+                severity="high", confidence=Confidence.HIGH,
+                module=MODULE_ID,
+                evidence=f"arp.opcode == 1, eth.src == {mac}, "
+                         f"{len(reqs)} requests, {len(targets)} targets",
+                pattern="arp_storm",
+                interpretation="ARP storm | broadcast flood / sweep | "
+                               "misconfigured device, loop, scanner"))
+
+    # ── SQL Slammer shape ──
+    for when, mac, src, dst in slammer_hits:
+        dev = device(mac) if mac else None
+        desc = (f"SQL Slammer worm shape: one 376-byte UDP datagram "
+                f"to {dst}:1434 (SQL Server Resolution overflow); "
+                "a normal monitor query is a few bytes")
+        if dev is not None:
+            dev.add_action(when, desc, Confidence.HIGH)
+        attack_events.append(("Worm traffic (SQL Slammer shape)",
+                              src or mac, dst))
+        findings.append(Finding(
+            title=f"SQL Slammer shape: {src} -> {dst}:1434",
+            description=desc + ". Evidence is the exact size, port "
+            "and padding shape; the payload itself is not executed "
+            "or decoded further.",
+            severity="critical", confidence=Confidence.HIGH,
+            module=MODULE_ID,
+            evidence=f"udp.dstport == 1434, payload 376 bytes, "
+                     f"{src} -> {dst}",
+            pattern="slammer",
+            interpretation="Worm | SQL Server Resolution overflow | "
+                           "lab replay of a known worm capture"))
+
+    # ── Overlapping fragments (teardrop shape) ──
+    for when, mac, src, dst in teardrop_hits[:5]:
+        dev = device(mac) if mac else None
+        desc = ("overlapping IP fragments (teardrop shape): two "
+                "fragments of one datagram cover the same bytes")
+        if dev is not None:
+            dev.add_action(when, desc, Confidence.HIGH)
+        attack_events.append(
+            ("Overlapping IP fragments (teardrop shape)", src or mac, dst))
+        findings.append(Finding(
+            title=f"Overlapping IP fragments: {src} -> {dst}",
+            description=desc + "; that is the crash/exploit shape, "
+            "not a retransmission (which repeats the identical range).",
+            severity="high", confidence=Confidence.HIGH,
+            module=MODULE_ID,
+            evidence=f"ip.src == {src}, ip.dst == {dst}, overlapping "
+                     "fragment ranges",
+            pattern="teardrop",
+            interpretation="Fragment-overlap attack | broken stack "
+                           "generating overlaps | capture artefact"))
 
     # ── Identity contradictions ──
     for dev in devices.values():
@@ -1385,7 +1542,14 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             lines.append(f"  From: {mail['from'] or '?'}  To: {', '.join(mail['to']) or '?'}")
             lines.append(f"  Subject: {mail['subject'] or '(no subject)'}")
             if mail["body"]:
-                lines.append(f"  Body: {mail['body']}")
+                body = mail["body"]
+                if len(body) > 1200:
+                    # Trimmer on screen, giant keeps 100%: a release
+                    # changelog body must not bury the story.
+                    body = (body[:1200] + f"\n  [... {len(mail['body']) - 1200} "
+                            "more characters of body; the full text is in "
+                            "the full-data Markdown]")
+                lines.append(f"  Body: {body}")
             lines.append("")
 
     anomalies = []

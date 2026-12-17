@@ -3,9 +3,10 @@ ui/presentation.py — How the analysis is presented on screen.
 
 Three presentations, chosen before the scan:
 
-- "new" (default, super tech): everything, full technical detail:
-  simplified summary, blacklist, capture story device by device,
-  coverage and the rest, as one flowing report.
+- "new" (default, super tech): everything, full technical detail,
+  segmented into numbered parts (verdict, devices to watch, story,
+  hunt, coverage, modules, findings, files) so each order of data
+  can be found without reading the whole flood.
 - "legacy": the old separated-sections layout, ordered with less
   noise. Every part gets its own block between ==== rules, so each
   section can be found and read on its own.
@@ -41,6 +42,27 @@ STORY_HEADINGS = (
 
 _RULE = "=" * 64
 _CLOSE = "-" * 64
+
+# Every heading belongs to one numbered part. The three modes show
+# the same orders of data; only the amount of detail changes.
+PART_OF = {
+    "SIMPLIFIED": (1, "VERDICT IN PLAIN WORDS"),
+    "SUMMARY - DEVICES TO WATCH": (2, "DEVICES TO WATCH"),
+    "CAPTURE STORY": (3, "THE STORY, DEVICE BY DEVICE"),
+    "EMAILS READ IN CLEARTEXT": (3, "THE STORY, DEVICE BY DEVICE"),
+    "ANOMALOUS TEXT IN UNEXPECTED PLACES": (4, "THE HUNT"),
+    "FLAG CANDIDATES": (4, "THE HUNT"),
+    "COVERT CHANNEL HUNT": (4, "THE HUNT"),
+    "PROTOCOL COVERAGE": (5, "COVERAGE: WHAT WAS READ, WHAT WAS NOT"),
+    "PRESENT BUT NOT TRANSLATED BY THE STORY ENGINE":
+        (5, "COVERAGE: WHAT WAS READ, WHAT WAS NOT"),
+}
+TOTAL_PARTS = 8  # + modules (6), findings (7), extractable files (8)
+
+
+def part_banner(number, title):
+    return ["", _RULE, f"  PART {number}/{TOTAL_PARTS} - {title}",
+            _RULE, ""]
 
 
 def normalize_presentation(value):
@@ -101,26 +123,79 @@ def section_block(title, body_lines):
     return lines
 
 
+def _number_simplified(lines):
+    """Number the simplified subsections 1-6, in reading order."""
+    order = ("Spoofing:", "Attacks on the network:", "Devices:",
+             "Users and passwords in plain sight:",
+             "Files sent in plain sight:", "Where each device goes:")
+    out, number = [], 0
+    for line in lines:
+        stripped = line.strip()
+        if any(stripped.startswith(head) for head in order):
+            number += 1
+            indent = line[:len(line) - len(line.lstrip())]
+            line = f"{indent}{number}. {stripped}"
+        out.append(line)
+    return out
+
+
 def render_story(story_text, presentation="new", width=None):
-    """Story text as display lines in the chosen presentation."""
+    """Story text as display lines in the chosen presentation.
+
+    New and legacy both segment the story into numbered parts;
+    legacy additionally boxes every section between ==== rules.
+    Simplified numbers its six subsections and shows nothing else.
+    """
     presentation = normalize_presentation(presentation)
+    sections = split_story_sections(story_text)
     if presentation == "simplified":
         lines = []
-        for heading, body in split_story_sections(story_text):
+        for heading, body in sections:
             if heading == "SIMPLIFIED":
-                lines = [heading] + body
+                lines = [heading] + _number_simplified(body)
                 break
         text = "\n".join(lines).strip() + "\n"
     elif presentation == "legacy":
-        lines = []
-        for heading, body in split_story_sections(story_text):
+        lines, seen_parts = [], set()
+        for heading, body in sections:
             if not heading:
                 lines.extend(body)
                 continue
+            part, title = PART_OF.get(heading, (5, "COVERAGE"))
+            if part > 4 and 4 not in seen_parts and seen_parts:
+                # The hunt always appears, even empty: a jump from
+                # part 3 to part 5 reads like something was hidden.
+                seen_parts.add(4)
+                lines.extend(part_banner(4, "THE HUNT"))
+                lines.append("  No anomalous text, flag candidates or "
+                             "covert-channel shapes were found.")
+                lines.append("")
+            if part not in seen_parts:
+                seen_parts.add(part)
+                lines.extend(part_banner(part, title))
             lines.extend(section_block(heading, body))
         text = "\n".join(lines)
     else:
-        text = story_text
+        lines, seen_parts = [], set()
+        for heading, body in sections:
+            if not heading:
+                lines.extend(body)
+                continue
+            part, title = PART_OF.get(heading, (5, "COVERAGE"))
+            if part > 4 and 4 not in seen_parts and seen_parts:
+                # The hunt always appears, even empty: a jump from
+                # part 3 to part 5 reads like something was hidden.
+                seen_parts.add(4)
+                lines.extend(part_banner(4, "THE HUNT"))
+                lines.append("  No anomalous text, flag candidates or "
+                             "covert-channel shapes were found.")
+                lines.append("")
+            if part not in seen_parts:
+                seen_parts.add(part)
+                lines.extend(part_banner(part, title))
+            lines.append(f"  [{part}] {heading}")
+            lines.extend(body)
+        text = "\n".join(lines)
     return wrap_lines(text, width)
 
 
@@ -145,9 +220,9 @@ def render_findings(findings, presentation="new", width=None):
         if getattr(f, "mitre_name", ""):
             body.append(f"      MITRE: {f.mitre_name}")
     if normalize_presentation(presentation) == "legacy":
-        lines = section_block("FINDINGS", body)
+        lines = part_banner(7, "FINDINGS") + section_block("FINDINGS", body)
     else:
-        lines = ["FINDINGS"] + body + [""]
+        lines = part_banner(7, "FINDINGS") + ["  [7] FINDINGS"] + body + [""]
     return wrap_lines("\n".join(lines), width)
 
 
@@ -157,10 +232,11 @@ def render_files(files_text, presentation="new", width=None):
     if normalize_presentation(presentation) == "simplified":
         return []
     if normalize_presentation(presentation) == "legacy":
-        lines = section_block("EXTRACTABLE FILES",
-                              files_text.splitlines())
+        lines = part_banner(8, "EXTRACTABLE FILES") + section_block(
+            "EXTRACTABLE FILES", files_text.splitlines())
     else:
-        lines = files_text.splitlines()
+        lines = part_banner(8, "EXTRACTABLE FILES") + \
+            files_text.splitlines()
     return wrap_lines("\n".join(lines), width)
 
 

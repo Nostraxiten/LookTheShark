@@ -462,13 +462,63 @@ def _iter_pcapng(data):
         offset += block_len
 
 
+def _iter_netmon(data):
+    """Microsoft Network Monitor 1.x/2.x (.cap, GMBU/RTSS).
+
+    Header padded to 128 bytes, then a frame index table of file
+    offsets. 2.x record: u64 usec delta, u32 orig len, u32 incl
+    len, packet bytes, trailer. 1.x record: u32 msec delta, u16
+    orig, u16 incl. Ethernet and raw-IP network types only; other
+    encapsulations raise UnsupportedCapture instead of guessing.
+    """
+    import calendar
+    if len(data) < 128:
+        raise UnsupportedCapture("netmon header truncated")
+    ver_minor, ver_major = data[4], data[5]
+    network = struct.unpack_from("<H", data, 6)[0]
+    linktype = {0: 1, 1: 1, 7: 101, 8: 101, 9: 101}.get(network)
+    if linktype is None:
+        raise UnsupportedCapture(f"netmon network type {network}")
+    year, month, _dow, day, hour, minute, sec, msec = \
+        struct.unpack_from("<HHHHHHHH", data, 8)
+    try:
+        start = calendar.timegm((year, month, day, hour, minute, sec,
+                                 0, 0, 0)) + msec / 1000.0
+    except Exception:
+        start = 0.0
+    table_off, table_len = struct.unpack_from("<II", data, 24)
+    if table_off + table_len > len(data) or table_len % 4:
+        raise UnsupportedCapture("netmon frame table does not fit")
+    for i in range(table_len // 4):
+        off = struct.unpack_from("<I", data, table_off + i * 4)[0]
+        if ver_major >= 2:
+            if off + 16 > len(data):
+                break
+            delta, _orig, incl = struct.unpack_from("<QII", data, off)
+            when = start + delta / 1e6
+            raw = data[off + 16:off + 16 + incl]
+            done = off + 16 + incl
+        else:
+            if off + 8 > len(data):
+                break
+            delta, _orig, incl = struct.unpack_from("<IHH", data, off)
+            when = start + delta / 1000.0
+            raw = data[off + 8:off + 8 + incl]
+            done = off + 8 + incl
+        if len(raw) < incl:
+            break  # truncated tail: count what exists
+        yield raw, linktype, when, min(done, len(data))
+
+
 def read_frames(path, progress_cb=None):
     """Read a capture into Frames + buckets. Raises UnsupportedCapture
     for formats/linktypes the native reader does not cover."""
     with open(path, "rb") as fh:
         data = fh.read()
     total_bytes = len(data)
-    if data[:4] == b"\x0a\x0d\x0d\x0a":
+    if data[:4] in (b"GMBU", b"RTSS"):
+        records = _iter_netmon(data)
+    elif data[:4] == b"\x0a\x0d\x0d\x0a":
         records = _iter_pcapng(data)
     else:
         records = _iter_pcap(data)
