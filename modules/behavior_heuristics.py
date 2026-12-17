@@ -121,15 +121,21 @@ def detect_beaconing(packets, max_variance: float = 0.1, min_connections: int = 
                 regular_count = sum(1 for i in intervals if abs(i - avg_interval) / avg_interval <= max_variance)
                 
                 if regular_count / len(intervals) > 0.8:
+                    # Regularity alone is not C2: updates, telemetry
+                    # and sync are periodic too. Name the pattern,
+                    # never claim command and control from a clock.
                     findings.append(Finding(
-                        title=f"Beaconing pattern detected towards {dst}:{dport}",
+                        title=f"Periodic connections towards {dst}:{dport} (beacon shape, C2 not claimed)",
                         description=(
                             f"Detected {len(times)} regular connections "
-                            f"every ~{avg_interval:.1f} seconds. Typical Command and Control (C2) behavior. "
+                            f"every ~{avg_interval:.1f} seconds. That is a "
+                            f"beacon shape; legitimate update checks, "
+                            f"telemetry and sync do the same, so C2 is "
+                            f"not claimed from regularity alone. "
                             f"Review manually."
                         ),
-                        severity="critical",
-                        confidence=Confidence.HIGH,
+                        severity="medium",
+                        confidence=Confidence.MEDIUM,
                         module=MODULE_ID,
                         evidence=f"{src} -> {dst}:{dport} ({len(times)} times)",
                         pattern="beaconing",
