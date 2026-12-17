@@ -202,7 +202,17 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     teardrop_hits = []  # (when, mac, src, dst) overlapping fragments
     seen_telnet = set()
     http_requests = []
-    tls_events = defaultdict(list)   # (src_mac, src, dst) -> [times]
+    tls_events = defaultdict(list)   # (src_mac, src, dst) -> [(time, size)]
+    # Precision shapes named without affirming: ACK-only probes,
+    # unsolicited SYN-ACK probes (zombie/idle calibration), spoofed
+    # SYNs and the RST/IP-ID replies a zombie gives back.
+    ack_probes = defaultdict(list)        # (mac, src, dst) -> [(when, sport, dport)]
+    synack_probes = defaultdict(list)     # (mac, src, dst, dport) -> [(when, sport)]
+    syn_seen = set()                      # (src, dst, sport, dport) plain SYNs
+    spoofed_syns = defaultdict(list)      # (mac, claimed_src, dst, dport) -> [when]
+    rst_replies = defaultdict(list)       # (src, dst) -> [(when, ip_id)]
+    sni_by_dst = defaultdict(set)         # dst ip -> TLS SNI domains
+    dns_ip_names = defaultdict(set)       # answer ip -> qname domains
     smtp_noise = Counter()           # mac -> empty SMTP sessions
     http_post = defaultdict(lambda: {"count":0,"bytes":0,"first":None,"mac":"","src":"","dst":"","host":"","path":""})
     http_creds = {}
@@ -356,12 +366,41 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                 dev.syn_events.append((when, fr.ip_dst, fr.tcp_dport))
                 dev.syn_targets[fr.ip_dst] += 1
                 dev.syn_ports[fr.tcp_dport] += 1
+                syn_seen.add((fr.ip_src, fr.ip_dst,
+                              fr.tcp_sport, fr.tcp_dport))
+                # A SYN claiming an IP that is not this MAC's usual
+                # address is only recorded here; it means something
+                # solely beside zombie calibration probes (below).
+                spoofed_syns[(src_mac, fr.ip_src, fr.ip_dst,
+                              fr.tcp_dport)].append(when)
+            # ACK scan probe shape: bare ACK, sequence 0, no payload.
+            # A real connection ACK carries a live sequence number,
+            # so seq 0 out of nowhere is a probe, not a conversation.
+            if fr.tcp_flags == 0x10 and fr.tcp_seq == 0 and \
+                    not fr.payload_len and src_mac:
+                ack_probes[(src_mac, fr.ip_src, fr.ip_dst)].append(
+                    (when, fr.tcp_sport, fr.tcp_dport))
+            # Unsolicited SYN-ACK: no SYN from the other side asked
+            # for it. Repeated, it is how an idle/zombie scan reads
+            # the zombie's IP-ID through its RST replies.
+            if fr.tcp_flags == 0x12 and not fr.payload_len and src_mac and \
+                    (fr.ip_dst, fr.ip_src, fr.tcp_dport,
+                     fr.tcp_sport) not in syn_seen:
+                synack_probes[(src_mac, fr.ip_src, fr.ip_dst,
+                               fr.tcp_dport)].append((when, fr.tcp_sport))
+            if fr.tcp_flags & 0x04:
+                rst_replies[(fr.ip_src, fr.ip_dst)].append(
+                    (when, fr.ip_id))
             if fr.payload_len and fr.tcp_dport == 443 and src_mac:
-                tls_events[(src_mac, fr.ip_src, fr.ip_dst)].append(when)
+                tls_events[(src_mac, fr.ip_src, fr.ip_dst)].append(
+                    (when, fr.payload_len))
                 if fr.payload[:1] == b"\x16":
                     try:
                         from modules.protocol_story import _tls_sni
-                        _note_domain(fr.ip_src, _tls_sni(fr.payload))
+                        _sni = _tls_sni(fr.payload)
+                        _note_domain(fr.ip_src, _sni)
+                        if _sni:
+                            sni_by_dst[fr.ip_dst].add(_sni.lower())
                     except Exception:
                         pass
             if fr.payload and (fr.tcp_sport in CLEARTEXT_PORTS
@@ -384,6 +423,9 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                 key = (fr.ip_dst, fr.ip_src, fr.dns_id, fr.dns_qname.lower())
                 dns_answers[key].append((when, src_mac, fr.ip_src,
                                          fr.dns_answers, fr.ip_ttl))
+                for _ans in fr.dns_answers:
+                    if _ans and _ans[0].isdigit():
+                        dns_ip_names[_ans].add(fr.dns_qname.lower())
             if fr.udp_dport == 161 and src_mac:
                 device(src_mac).snmp_targets[fr.ip_dst] += 1
             if fr.udp_dport in (5353, 5355, 137) and fr.dns_qname and src_mac:
@@ -836,28 +878,219 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                 severity="medium", confidence=Confidence.MEDIUM, module=MODULE_ID,
                 evidence=f"{agg['src']} -> {agg['dst']}:80 {agg['path']} x{agg['count']}",
                 pattern="http_bulk_transfer", timestamp=_ts(agg["first"])))
-    for (mac, src, dst), times in tls_events.items():
-        if len(times) < 8:
+    # Periodic opaque sends are named as beaconing; botnet/C2 is
+    # only raised with independent signals on top of regularity,
+    # because legitimate services (updates, telemetry, sync) are
+    # periodic too. Periodicity alone never claims C2.
+    _beacons = []  # dicts reused for the multi-host botnet check
+    for (mac, src, dst), events in tls_events.items():
+        if len(events) < 8:
             continue
-        times = sorted(times)
+        events = sorted(events)
+        times = [t for t, _sz in events]
+        sizes = [sz for _t, sz in events]
         intervals = [b - a for a, b in zip(times, times[1:]) if b - a > 0.5]
         if len(intervals) < 7:
             continue
         med = sorted(intervals)[len(intervals)//2]
         regular = [i for i in intervals if abs(i - med) <= max(0.25, med * 0.05)]
-        if med >= 2 and len(regular) >= 7 and len(regular) / len(intervals) >= 0.85:
-            dev = device(mac)
-            dev.add_action(times[0], f"periodic beaconing: {len(times)} opaque records "
-                           f"to {dst}:443 every ~{med:.0f} s; the content cannot be read, "
-                           "the regularity can", Confidence.MEDIUM)
+        if not (med >= 2 and len(regular) >= 7 and
+                len(regular) / len(intervals) >= 0.85):
+            continue
+        dev = device(mac)
+        dev.add_action(times[0], f"periodic beaconing: {len(times)} opaque records "
+                       f"to {dst}:443 every ~{med:.0f} s; the content cannot be read, "
+                       "the regularity can", Confidence.MEDIUM)
+        findings.append(Finding(
+            title=f"Periodic beaconing: {src} (MAC {mac}) -> {dst}",
+            description=f"{len(times)} sends to {dst}:443 with median interval {med:.1f} s "
+                        f"({len(regular)}/{len(intervals)} regular intervals). "
+                        "Beacon pattern; without decrypting, C2 is not claimed.",
+            severity="medium", confidence=Confidence.MEDIUM, module=MODULE_ID,
+            evidence=f"{src} -> {dst}:443, median {med:.1f} s",
+            pattern="periodic_beacon", timestamp=_ts(times[0])))
+        # Independent signals beyond regularity.
+        signals = []
+        if dst not in sni_by_dst and dst not in dns_ip_names:
+            signals.append("no DNS name or TLS SNI for the destination "
+                           "anywhere in the capture")
+        med_size = sorted(sizes)[len(sizes)//2]
+        if med_size <= 512 and \
+                sum(1 for sz in sizes if abs(sz - med_size) <= 64) >= len(sizes) * 0.8:
+            signals.append(f"small, near-fixed payload size "
+                           f"(median {med_size} bytes)")
+        if len(regular) >= 15:
+            signals.append(f"sustained for {len(regular)} regular intervals")
+        _beacons.append({"mac": mac, "src": src, "dst": dst,
+                         "when": times[0], "med": med,
+                         "count": len(times), "signals": signals})
+    # Botnet shape: several distinct devices beaconing to the same
+    # destination on a similar period. One periodic client is a
+    # service until proven otherwise; a fleet on one clock is not.
+    _by_dst = defaultdict(list)
+    for _b in _beacons:
+        _by_dst[_b["dst"]].append(_b)
+    for dst, group in _by_dst.items():
+        hosts = {g["src"] for g in group}
+        meds = sorted(g["med"] for g in group)
+        similar = len(meds) >= 3 and meds[-1] <= meds[0] * 1.5 + 1
+        if len(hosts) >= 3 and similar:
+            when = min(g["when"] for g in group)
+            host_list = ", ".join(sorted(hosts))
+            for g in group:
+                device(g["mac"]).add_action(
+                    g["when"],
+                    f"possible botnet/C2 beaconing: one of {len(hosts)} "
+                    f"devices sending periodic opaque records to {dst}:443 "
+                    f"every ~{g['med']:.0f} s on a shared clock; a fleet "
+                    "beaconing together is not a normal update check",
+                    Confidence.MEDIUM)
+            attack_events.append(
+                ("Possible botnet/C2 beaconing", host_list, dst))
             findings.append(Finding(
-                title=f"Periodic beaconing: {src} (MAC {mac}) -> {dst}",
-                description=f"{len(times)} sends to {dst}:443 with median interval {med:.1f} s "
-                            f"({len(regular)}/{len(intervals)} regular intervals). "
-                            "Beacon pattern; without decrypting, C2 is not claimed.",
-                severity="medium", confidence=Confidence.MEDIUM, module=MODULE_ID,
-                evidence=f"{src} -> {dst}:443, median {med:.1f} s",
-                pattern="periodic_beacon", timestamp=_ts(times[0])))
+                title=f"Possible botnet/C2 beaconing: {len(hosts)} devices -> {dst}",
+                description=f"{len(hosts)} distinct devices ({host_list}) send "
+                            f"periodic opaque records to {dst}:443 with similar "
+                            f"periods ({meds[0]:.0f}-{meds[-1]:.0f} s). Shared "
+                            "destination plus shared clock is the botnet shape; "
+                            "content is encrypted, so C2 is possible, not proven. "
+                            "A managed fleet with a common telemetry endpoint "
+                            "is the legitimate alternative.",
+                severity="high", confidence=Confidence.MEDIUM,
+                module=MODULE_ID,
+                evidence=f"{host_list} -> {dst}:443, periods "
+                         f"{meds[0]:.1f}-{meds[-1]:.1f} s",
+                pattern="botnet_beacon", timestamp=_ts(when),
+                interpretation="Botnet/C2 beaconing | several hosts, one "
+                               "destination, one clock | managed fleet "
+                               "telemetry, common update server"))
+        elif len(group) == 1 and len(group[0]["signals"]) >= 3:
+            # Single host: only with every independent signal present.
+            g = group[0]
+            device(g["mac"]).add_action(
+                g["when"],
+                f"possible C2 beaconing: periodic opaque records to "
+                f"{dst}:443 every ~{g['med']:.0f} s plus "
+                + "; ".join(g["signals"])
+                + "; regularity alone would not be enough to say this",
+                Confidence.MEDIUM)
+            attack_events.append(
+                ("Possible C2 beaconing", g["src"], dst))
+            findings.append(Finding(
+                title=f"Possible C2 beaconing: {g['src']} -> {dst}",
+                description=f"Periodic opaque sends to {dst}:443 every "
+                            f"~{g['med']:.0f} s, and independently: "
+                            + "; ".join(g["signals"])
+                            + ". Together that is the C2 beacon shape; "
+                            "encrypted content means it stays possible, "
+                            "not proven. Legitimate telemetry to a bare "
+                            "IP is the alternative.",
+                severity="high", confidence=Confidence.MEDIUM,
+                module=MODULE_ID,
+                evidence=f"{g['src']} -> {dst}:443 x{g['count']}, "
+                         f"median {g['med']:.1f} s; " + "; ".join(g["signals"]),
+                pattern="c2_beacon", timestamp=_ts(g["when"]),
+                interpretation="C2 beaconing | regularity plus unnamed "
+                               "destination and fixed small payloads | "
+                               "telemetry, update checks, sync clients"))
+
+    # ── ACK-probe shape: named, not affirmed ──
+    # Bare ACKs with sequence 0 probe whether a firewall filters a
+    # port (ACK scan). Two packets are a shape, not proof: capture
+    # may start mid-flow. Confidence grows with count/port spread
+    # and with RST replies, never to certainty from shape alone.
+    for (mac, src, dst), probes in ack_probes.items():
+        if len(probes) < 2:
+            continue
+        ports = sorted({dport for _w, _sp, dport in probes})
+        when = min(w for w, _sp, _dp in probes)
+        rsts = len(rst_replies.get((dst, src), []))
+        strong = len(probes) >= 4 or len(ports) >= 4
+        conf = Confidence.MEDIUM if strong else Confidence.LOW
+        port_list = ", ".join(str(x) for x in ports[:12])
+        desc = (f"ACK-probe shape: {len(probes)} bare ACK packets "
+                f"(sequence 0, no payload) to {dst} port(s) {port_list}"
+                + (f", answered by {rsts} RST(s)" if rsts else
+                   ", with no reply in the capture")
+                + "; that is how an ACK scan maps firewall filtering, "
+                "but this alone does not confirm one")
+        device(mac).add_action(when, desc, conf)
+        attack_events.append(
+            ("Possible ACK scan (not confirmed)", src, dst))
+        findings.append(Finding(
+            title=f"ACK-probe shape (possible ACK scan, not confirmed): "
+                  f"{src} -> {dst}",
+            description=desc + ". A normal ACK belongs to a live "
+                        "connection and carries its sequence number; "
+                        "sequence 0 out of nowhere is a probe shape. "
+                        "Mid-flow capture or a broken stack can look "
+                        "the same, so it is named, not affirmed.",
+            severity="medium" if strong else "low", confidence=conf,
+            module=MODULE_ID,
+            evidence=f"tcp.flags == 0x10, tcp.seq == 0, {src} -> {dst} "
+                     f"ports {port_list}, x{len(probes)}, RST replies {rsts}",
+            pattern="ack_probe", timestamp=_ts(when),
+            interpretation="ACK scan | bare ACK probes with sequence 0 | "
+                           "mid-flow capture, broken stack, keepalive"))
+
+    # ── Zombie/idle scan shape: three legs or it is not named ──
+    # (1) repeated unsolicited SYN-ACK probes to one host/port,
+    # (2) its RST replies carrying IP-IDs that step by one, and
+    # (3) SYNs from the same MAC claiming that host's IP (the
+    # spoofed leg aimed at the real target). Missing any leg, the
+    # capture does not show an idle scan and nothing is claimed.
+    _zombie_seen = set()
+    for (mac, src, zombie, dport), probes in sorted(
+            synack_probes.items(),
+            key=lambda kv: 0 if device(kv[0][0]).ip == kv[0][1] else 1):
+        if len(probes) < 4:
+            continue
+        rsts = sorted(rst_replies.get((zombie, src), []))
+        ids = [ip_id for _w, ip_id in rsts if ip_id >= 0]
+        steps = [b - a for a, b in zip(ids, ids[1:])]
+        unit_steps = sum(1 for st in steps if st == 1)
+        if len(ids) < 4 or not steps or unit_steps / len(steps) < 0.7:
+            continue
+        spoofed = [(claimed, dst, dp, times)
+                   for (m2, claimed, dst, dp), times in spoofed_syns.items()
+                   if m2 == mac and claimed == zombie and dst != zombie]
+        if not spoofed:
+            continue
+        dev = device(mac)
+        if dev.ip == zombie:
+            continue  # its own address: not a borrowed identity
+        if (mac, zombie) in _zombie_seen:
+            continue  # same idle scan, probes claiming another address
+        _zombie_seen.add((mac, zombie))
+        when = min(w for w, _sp in probes)
+        targets = ", ".join(sorted({f"{dst}:{dp}"
+                                    for _c, dst, dp, _t in spoofed}))
+        desc = (f"possible zombie/idle scan: {len(probes)} unsolicited "
+                f"SYN-ACK probes to {zombie}:{dport} read its IP-ID "
+                f"through {len(ids)} RST replies stepping by one "
+                f"({ids[0]}..{ids[-1]}), while SYNs from this MAC claim "
+                f"{zombie} towards {targets}; the borrowed identity is "
+                "the point of an idle scan, but the capture shows the "
+                "shape, not the scanner's intent")
+        dev.add_action(when, desc, Confidence.MEDIUM)
+        attack_events.append(
+            ("Possible zombie/idle scan", src, targets))
+        findings.append(Finding(
+            title=f"Possible zombie/idle scan: {src} via {zombie}",
+            description=desc + ". All three legs are present: "
+                        "calibration probes, unit-step IP-IDs in the "
+                        "RSTs, and spoofed SYNs borrowing the zombie's "
+                        "address. A NAT or proxy rewriting addresses "
+                        "is the legitimate alternative.",
+            severity="high", confidence=Confidence.MEDIUM,
+            module=MODULE_ID,
+            evidence=f"unsolicited SYN-ACK x{len(probes)} {src} -> "
+                     f"{zombie}:{dport}; RST IP-IDs {ids[0]}..{ids[-1]}; "
+                     f"spoofed SYN {zombie} -> {targets} from MAC {mac}",
+            pattern="zombie_scan", timestamp=_ts(when),
+            interpretation="Idle/zombie scan | IP-ID side channel via a "
+                           "borrowed host | NAT/proxy address rewriting, "
+                           "lab replay"))
     for claimed_ip, owners in arp_owners.items():
         if len(owners) >= 3:
             macs = ", ".join(sorted(owners)[:6])
