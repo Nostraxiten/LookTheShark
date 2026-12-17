@@ -21,6 +21,8 @@ The pcap can lie. Looktheshark does not: every finding carries its evidence, a c
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
+**Current release: Looktheshark 2.3.0 Fénix.** Major updates carry a name. Fénix is the corpus-trained release: real public captures were used to segment the interface, widen protocol recognition, and remove false positives found in real traffic. Looktheshark is also the pioneer piece of a future security framework: the capture translator the rest can build around.
+
 ## What you get
 
 ### Summary first: devices to watch
@@ -68,7 +70,7 @@ When a capture carries files, Looktheshark says so and lists them numbered, with
 
 ### Network attacks, honest confidence
 
-ARP spoofing, DNS spoofing and DHCP rogue are detected by pattern, each with confidence, evidence and the legitimate alternative (failover, migration, conflict). Cleartext credentials are visible by default in your own labs; redaction is optional, never forced.
+ARP spoofing, DNS spoofing and DHCP rogue are detected by pattern, each with confidence, evidence and the legitimate alternative (failover, migration, conflict). Fénix adds ARP storm/sweep detection, SQL Slammer by exact packet shape, and overlapping IP fragments (teardrop). Cleartext credentials are visible by default in your own labs; redaction is optional, never forced.
 
 ### Covert channels and decryption
 
@@ -142,7 +144,7 @@ pip install -r requirements-full.txt
 
 ## Usage
 
-Interactive menu, with a pcap picker (10 most recent captures, filter by name fragment, or paste a path). Before the scan it asks how to present the analysis, in three modes: super tech (`new`, everything, full technical detail), `legacy` (ordered separated sections, less noise), or `simplified` (for users/teachers; this version gives few, simplified data in small tables, but it monitors 100% of what is there: spoofing yes/no in plain words, every network attack who-to-whom, every device with name or unknown plus IP and MAC, every user/password in plain sight, every file sent in plain sight grouped by sender, and every IP with all the domains it goes to — no "+N more" cut in any table). Simplified is only the screen: the full scan still runs as in super tech, and the complete reports are saved to their numbered files, never printed. On narrow terminals such as Termux, lines wrap short instead of being cut:
+Interactive menu, with a pcap picker (10 most recent captures, filter by name fragment, or paste a path). Before the scan it asks how to present the analysis, in three segmented modes: super tech (`new`, everything, full technical detail in eight numbered parts), `legacy` (the same eight ordered parts with separated sections and less noise), or `simplified` (for users/teachers; six numbered subsections with few, simplified data in small tables, but it monitors 100% of what is there: spoofing yes/no in plain words, every network attack who-to-whom, every device with name or unknown plus IP and MAC, every user/password in plain sight, every file sent in plain sight grouped by sender, and every IP with all the domains it goes to — no "+N more" cut in any table). The hunt part (anomalous text, flags and covert channels) is always shown in super tech and legacy, even when it is empty. Simplified is only the screen: the full scan still runs as in super tech, and the complete reports are saved to their numbered files, never printed. On narrow terminals such as Termux, lines wrap short instead of being cut:
 
 ```bash
 python lookingtheshark.py
@@ -218,6 +220,21 @@ LookTheShark/
 ## Offline reputation
 
 The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and Looktheshark loads them on the next run.
+
+## Changelog
+
+### 2.3.0 Fénix
+
+Major updates carry a name; Fénix is the first named one. It was trained blind against 62 public captures (enterprise, attacks, mail, web, VoIP, industrial and IoT traffic): run the capture, read the story, fix the generic cause, keep the corpus out of git.
+
+- Segmented interface in all three modes: super tech and legacy always show eight numbered parts (verdict, devices to watch, story, hunt, coverage, technical modules, findings, extractable files); simplified shows six numbered subsections and still lists 100% with no cuts. Super tech now prints findings too.
+- New detections: ARP storm/sweep, SQL Slammer by exact packet shape, and overlapping IP fragments (teardrop).
+- NetMon 1.x/2.x `.cap` reader, so older Microsoft captures open instead of failing as unsupported.
+- Wider recognition: VNC by RFB banner, TFTP on ephemeral TID ports, SSH/DTLS/TLS by signature on moved ports, AMQPS, and LLDP/STP/MPLS/HSRP/PIM/RSVP/IGMP/EIGRP/MNDP/HTTP-alt named in coverage.
+- False positives removed with real traffic: SMB magic after the NetBIOS header and encrypted SMB3 are valid (1,720 false `malformed` in the corpus down to 0); confirmed-flow continuations are no longer malformed; ISP hostnames are not DNS exfiltration; known service ports and common web tokens are not covert identifiers; encrypted SSH is not judged by length; giant mail bodies are trimmed on screen with 100% kept in the full-data Markdown.
+- Honest limit kept: Bluetooth/HCI captures are not read yet and fail with a clear error instead of invented output.
+
+Looktheshark is the pioneer of a future security framework: first the translator that makes captures readable with evidence, then the pieces that build on that story.
 
 ## Tests
 

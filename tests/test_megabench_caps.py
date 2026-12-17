@@ -17,6 +17,7 @@ def test_tshark_export_skips_absent_protocols(monkeypatch):
         return R()
 
     monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/tshark")
     buckets = {"tcp_port": {80: 10, 25: 2}, "udp_port": {53: 5}}
     extractable.collect_tshark("x.pcap", buckets)
     exported = [c[4].split(",")[0] for c in calls]
@@ -33,5 +34,6 @@ def test_tshark_export_all_without_buckets(monkeypatch):
         return R()
 
     monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/tshark")
     extractable.collect_tshark("x.pcap")
     assert len(calls) == 4

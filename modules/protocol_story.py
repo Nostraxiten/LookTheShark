@@ -36,11 +36,15 @@ TCP_SERVICES = {
     3306: ("MySQL", "readable"), 3389: ("RDP", "encrypted"),
     4840: ("OPC UA", "readable"), 50051: ("gRPC", "readable"),
     5060: ("SIP", "readable"), 5432: ("PostgreSQL", "readable"),
-    5672: ("AMQP", "readable"), 6379: ("Redis", "readable"),
+    5672: ("AMQP", "readable"), 5671: ("AMQPS", "encrypted"), 6379: ("Redis", "readable"),
     6667: ("IRC", "readable"), 8883: ("MQTTS", "encrypted"),
     9200: ("Elasticsearch", "readable"), 102: ("S7comm", "readable"),
     179: ("BGP", "readable"), 20000: ("DNP3", "readable"),
     27017: ("MongoDB", "readable"),
+    5900: ("VNC", "counted"), 5901: ("VNC", "counted"),
+    5902: ("VNC", "counted"), 8080: ("HTTP", "readable"),
+    8000: ("HTTP", "readable"), 8888: ("HTTP", "readable"),
+    3128: ("HTTP proxy", "readable"), 646: ("LDP", "counted"),
 }
 UDP_SERVICES = {
     53: ("DNS", "readable"), 67: ("DHCP", "readable"),
@@ -58,15 +62,24 @@ UDP_SERVICES = {
     5353: ("mDNS", "readable"), 5355: ("LLMNR", "readable"),
     5683: ("CoAP", "readable"), 6081: ("Geneve", "counted"),
     51820: ("WireGuard", "encrypted"), 47808: ("BACnet/IP", "readable"),
+    1434: ("MSSQL monitor", "counted"), 5349: ("STUN/TURN", "readable"),
+    4433: ("DTLS", "encrypted"), 1985: ("HSRP", "readable"),
+    5678: ("MNDP (MikroTik discovery)", "readable"),
+    646: ("LDP", "counted"),
 }
 IP_PROTOCOLS = {
     1: ("ICMP", "counted"), 47: ("GRE", "counted"),
     50: ("IPsec ESP", "encrypted"), 51: ("IPsec AH", "counted"),
     58: ("ICMPv6", "counted"), 89: ("OSPF", "readable"),
     112: ("VRRP", "readable"), 132: ("SCTP", "counted"),
+    2: ("IGMP", "counted"), 46: ("RSVP", "counted"),
+    88: ("EIGRP", "counted"), 103: ("PIM", "counted"),
+    41: ("IPv6-in-IPv4 tunnel", "counted"),
 }
 ETHERTYPES = {0x88CC: ("LLDP", "readable"), 0x8809: ("LACP", "counted"),
-              0x88E1: ("HomePlug", "counted"), 0x888E: ("802.1X/EAPOL", "readable")}
+              0x88E1: ("HomePlug", "counted"), 0x888E: ("802.1X/EAPOL", "readable"),
+              0x8847: ("MPLS", "counted"), 0x8848: ("MPLS multicast", "counted"),
+              0x9000: ("Ethernet loopback test", "counted")}
 
 _STR_RE = re.compile(rb"[ -~]{4,}")
 
@@ -169,6 +182,8 @@ def _detail(proto, data, client):
                 cmd = struct.unpack_from("<H", data, off + 12)[0] if off + 14 <= len(data) else -1
                 names = [x for x in s if "\\" in x or "." in x]
                 return f"SMB2 command {cmd}" + (f" mentioning {', '.join(names[:3])}" if names else "")
+            if b"\xfdSMB" in data:
+                return "SMB3 encrypted transform; content encrypted, not invented"
             if b"\xffSMB" in data:
                 return "SMB1 dialect present (legacy, worth flagging)"
             return "file-sharing traffic" + (f" mentioning {', '.join(s[:3])}" if s else "")
@@ -324,6 +339,11 @@ def _detail(proto, data, client):
             paths = [x for x in s if x.startswith("/")]
             return "RPC traffic" + (f" method {paths[0]}" if paths else
                                     (f" mentioning {', '.join(s[:2])}" if s else ""))
+        if proto == "DTLS":
+            return "DTLS record; content encrypted, not invented"
+        if proto == "MSSQL monitor":
+            return (f"SQL Server Resolution datagram, {len(data)} bytes"
+                    + (" (Slammer size)" if len(data) == 376 else ""))
         if proto == "TFTP":
             kinds = {1: "read request", 2: "write request", 3: "data", 4: "ack", 5: "error"}
             op = struct.unpack_from(">H", data, 0)[0] if len(data) >= 2 else 0
@@ -410,12 +430,11 @@ def _validate(proto, data):
                 return (b"\n" in data or n < 255), "SSH banner without line end"
             if _printable_ratio(data) > 0.9:
                 return False, "readable text that is not an SSH banner"
-            if n >= 6:
-                pkt_len = struct.unpack_from(">I", data, 0)[0]
-                padding = data[4]
-                if 5 <= pkt_len <= 35000 and padding < pkt_len:
-                    return True, ""
-            return False, "SSH binary packet length/padding do not fit"
+            # After NEWKEYS the whole SSH packet, length included,
+            # is encrypted: a binary segment on port 22 cannot be
+            # judged malformed by its first four bytes. Readable
+            # text that is not a banner (above) still is.
+            return True, ""
         if proto == "Kerberos":
             body = data
             if n >= 5 and data[0] & 0x80 == 0 and \
@@ -464,10 +483,10 @@ def _validate(proto, data):
                 return False, f"TACACS+ packet type {data[1]} does not exist"
             return True, ""
         if proto == "SMB2/3":
-            for magic in (b"\xfeSMB", b"\xffSMB"):
-                if magic in data[:5]:
+            for magic in (b"\xfeSMB", b"\xffSMB", b"\xfdSMB"):
+                if magic in data[:8]:  # NetBIOS session header is 4 bytes
                     off = data.index(magic)
-                    need = 64 if magic == b"\xfeSMB" else 32
+                    need = 64 if magic == b"\xfeSMB" else 52 if magic == b"\xfdSMB" else 32
                     if n - off < need and off == 4 and \
                             struct.unpack_from(">I", data, 0)[0] & 0xFFFFFF >= need:
                         return True, ""  # segmented header
@@ -486,6 +505,8 @@ def _validate(proto, data):
                 return False, f"RPC version {rpc_vers} is not 2"
             return True, ""
         if proto == "MySQL":
+            if n >= 5 and data[0] in (20, 21, 22, 23) and data[1] == 3:
+                return True, ""  # MySQL upgraded to TLS; encrypted
             if n < 5:
                 return False, "MySQL packet header truncated"
             length = int.from_bytes(data[0:3], "little")
@@ -740,6 +761,28 @@ def _validate(proto, data):
                 if data[3] <= 9 and length <= 16777215:
                     return True, ""
             return False, "no HTTP/2 preface or frame header"
+        if proto == "DTLS":
+            if n < 13 or data[0] not in (20, 21, 22, 23):
+                return False, "no DTLS record header"
+            if data[1:3] not in (b"\xfe\xff", b"\xfe\xfd", b"\xfe\xfc"):
+                return False, "DTLS version does not exist"
+            length = struct.unpack_from(">H", data, 11)[0]
+            if length > n - 13 and length > 18432:
+                return False, "DTLS record length is impossible"
+            return True, ""
+        if proto == "MSSQL monitor":
+            return True, ""
+        if proto == "DTLS":
+            if n < 13 or data[0] not in (20, 21, 22, 23):
+                return False, "no DTLS record header"
+            if data[1:3] not in (b"\xfe\xff", b"\xfe\xfd", b"\xfe\xfc"):
+                return False, "DTLS version does not exist"
+            length = struct.unpack_from(">H", data, 11)[0]
+            if length > 18432:
+                return False, "DTLS record length is impossible"
+            return True, ""
+        if proto == "MSSQL monitor":
+            return True, ""
         if proto == "TFTP":
             if n < 2:
                 return False, "TFTP header truncated"
@@ -762,7 +805,6 @@ def _validate(proto, data):
             if n < 240 or data[236:240] != b"\x63\x82\x53\x63":
                 return False, "no BOOTP magic cookie"
             return True, ""
-        if proto == "HTTP":
             first = data.split(b"\n", 1)[0]
             if first.startswith((b"GET ", b"POST ", b"PUT ", b"DELETE ",
                                  b"HEAD ", b"OPTIONS ", b"PATCH ", b"HTTP/")):
@@ -774,19 +816,13 @@ def _validate(proto, data):
         if proto in ("FTP", "Telnet", "SMTP", "POP3", "IMAP"):
             if _printable_ratio(data) > 0.85:
                 return True, ""
-            return False, f"{proto} payload is not readable text"
-        if proto == "HTTP":
-            first = data.split(b"\n", 1)[0]
-            if first.startswith((b"GET ", b"POST ", b"PUT ", b"DELETE ",
-                                 b"HEAD ", b"OPTIONS ", b"PATCH ", b"HTTP/")):
-                return True, ""
-            # Header/body continuation segments are readable text too.
-            if _printable_ratio(data) > 0.85:
-                return True, ""
-            return False, "HTTP payload is not readable text"
-        if proto in ("FTP", "Telnet", "SMTP", "POP3", "IMAP"):
-            if _printable_ratio(data) > 0.85:
-                return True, ""
+            if proto == "Telnet" and b"\xff" in data:
+                # IAC negotiation bytes (WILL/WONT/DO/DONT + option)
+                # are Telnet working, not unreadable payload.
+                stripped = re.sub(rb"\xff[\xfb-\xfe].|\xff\xfa.*?\xff\xf0",
+                                  b"", data, flags=re.S)
+                if not stripped or _printable_ratio(stripped) > 0.7:
+                    return True, ""
             return False, f"{proto} payload is not readable text"
         if proto == "SMTP submission":
             first = data.split(b"\n", 1)[0].upper()
@@ -803,7 +839,10 @@ def _validate(proto, data):
             return False, f"no {proto} request/status line"
         if proto == "IRC":
             if _printable_ratio(data) > 0.95 and re.match(
-                    rb"(:\S+ )?(NICK|USER|JOIN|PRIVMSG|PING|PONG|QUIT|\d{3})\b", data):
+                    rb"(:\S+ )?(NICK|USER|JOIN|PART|PRIVMSG|NOTICE|PING|PONG|"
+                    rb"QUIT|ISON|WHO|WHOIS|WHOWAS|MODE|TOPIC|NAMES|LIST|"
+                    rb"INVITE|KICK|AWAY|CAP|AUTHENTICATE|PASS|OPER|KILL|"
+                    rb"ERROR|\d{3})\b", data):
                 return True, ""
             return False, "no IRC command line"
         if proto == "IPP":
@@ -959,6 +998,43 @@ def classify(frame, _depth=0):
                 "probe": False, "confirmed": True,
                 "confirmed_kind": "payload",
                 "service_status": "readable"}
+    if data.startswith(b"RFB ") and frame.tcp_sport >= 0:
+        return {"proto": "VNC", "status": "readable",
+                "detail": "VNC (RFB) banner " + data.splitlines()[0][:30]
+                .decode("utf-8", "replace"),
+                "service_port": frame.tcp_sport, "client": False,
+                "valid": True, "malformed_reason": "", "inner": None,
+                "probe": False, "confirmed": True,
+                "confirmed_kind": "payload", "service_status": "readable"}
+    if frame.udp_sport >= 0 and len(data) >= 4 and data[0] == 0 and \
+            data[1] in (3, 4, 5):
+        # TFTP moves to ephemeral TID ports after the request:
+        # DATA/ACK/ERROR opcodes there are still TFTP.
+        return {"proto": "TFTP", "status": "counted",
+                "detail": "TFTP data/ack on transfer port",
+                "service_port": 69, "client": data[1] == 4,
+                "valid": True, "malformed_reason": "", "inner": None,
+                "probe": False, "confirmed": True,
+                "confirmed_kind": "payload", "service_status": "counted"}
+    if data.startswith(b"SSH-") and b"\n" in data[:255]:
+        return {"proto": "SSH/SFTP", "status": "encrypted",
+                "detail": "SSH banner " + data.splitlines()[0][:60].decode(
+                    "utf-8", "replace") + "; session encrypted",
+                "service_port": frame.tcp_sport, "client": False,
+                "valid": True, "malformed_reason": "", "inner": None,
+                "probe": False, "confirmed": True,
+                "confirmed_kind": "payload",
+                "service_status": "encrypted"}
+    if frame.udp_sport >= 0 and len(data) >= 13 and \
+            data[0] in (20, 21, 22, 23) and \
+            data[1:3] in (b"\xfe\xff", b"\xfe\xfd", b"\xfe\xfc"):
+        return {"proto": "DTLS", "status": "encrypted",
+                "detail": "DTLS record; content encrypted, not invented",
+                "service_port": min(frame.udp_sport, frame.udp_dport),
+                "client": True, "valid": True, "malformed_reason": "",
+                "inner": None, "probe": False, "confirmed": True,
+                "confirmed_kind": "payload",
+                "service_status": "encrypted"}
     if b"Upgrade: websocket" in data or b"Sec-WebSocket-Key" in data:
         return {"proto": "WebSocket", "status": "readable",
                 "detail": "HTTP upgrade to WebSocket",
@@ -1041,6 +1117,17 @@ def classify(frame, _depth=0):
             if port in TCP_SERVICES:
                 proto, status = TCP_SERVICES[port]
                 return judged(proto, status, port, client)
+        if len(data) >= 5 and data[0] in (20, 21, 22, 23) and \
+                data[1] == 3 and data[2] <= 4:
+            # TLS record on an unknown port: encrypted, named as
+            # TLS, content not invented.
+            return {"proto": "TLS (unknown port)", "status": "encrypted",
+                    "detail": "TLS record; content encrypted, not invented",
+                    "service_port": min(frame.tcp_sport, frame.tcp_dport),
+                    "client": True, "valid": True, "malformed_reason": "",
+                    "inner": None, "probe": False, "confirmed": True,
+                    "confirmed_kind": "payload",
+                    "service_status": "encrypted"}
         return None
     if frame.udp_sport >= 0:
         for port, client in ((frame.udp_dport, True), (frame.udp_sport, False)):
@@ -1054,6 +1141,8 @@ def classify(frame, _depth=0):
     if proto_num in IP_PROTOCOLS:
         proto, status = IP_PROTOCOLS[proto_num]
         return judged(proto, status, proto_num, True)
+    if frame.eth_type <= 1500 and data[:3] == b"\x42\x42\x03":
+        return judged("STP (spanning tree)", "readable", 0, True)
     if frame.eth_type in ETHERTYPES:
         proto, status = ETHERTYPES[frame.eth_type]
         info = judged(proto, status, frame.eth_type, True)

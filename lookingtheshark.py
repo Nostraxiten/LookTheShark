@@ -52,7 +52,7 @@ from ui.banner import show_banner
 from ui.menu import (prompt_file, select_modules, prompt_export_format,
                      prompt_presentation, MENU_ITEMS)
 from ui.presentation import (normalize_presentation, render_story,
-                             render_findings, render_files,
+                             render_findings, render_files, part_banner,
                              display_width)
 
 # ── Import modules ────────────────────────────────────
@@ -173,7 +173,7 @@ def run_analysis(
                         story_text,
                         config.get("presentation", "new"),
                         display_width(console)):
-                    progress.print("  " + line.replace("[", "(").replace("]", ")") if line else "")
+                    progress.print("  " + line.replace("[", "\\[") if line else "")
             except Exception as e:
                 config["story_error"] = str(e); story_findings = []
         else:
@@ -210,12 +210,13 @@ def run_analysis(
             config["capture_info"] = capture_info
             config["findings_raw"] = raw_findings() or list(all_findings)
             if normalize_presentation(
-                    config.get("presentation", "new")) == "legacy":
+                    config.get("presentation", "new")) != "simplified":
                 for line in render_findings(
-                        aggregate_findings(all_findings), "legacy",
+                        aggregate_findings(all_findings),
+                        config.get("presentation", "new"),
                         display_width(console)):
                     progress.print(
-                        "  " + line.replace("[", "(").replace("]", ")")
+                        "  " + line.replace("[", "\\[")
                         if line else "")
             return all_findings, capture_info
 
@@ -247,6 +248,9 @@ def run_analysis(
             progress.print(SEPARATOR)
 
         modules_to_run = [m for m in selected_modules if m not in ("mitre", "diff")]
+        if modules_to_run and not _simplified:
+            for line in part_banner(6, "TECHNICAL MODULES"):
+                progress.print("  " + line if line else "")
 
         if modules_to_run:
             mod_task = progress.add_task("[cyan]Analysing modules...", total=len(modules_to_run), status=f"0/{len(modules_to_run)}")
@@ -268,11 +272,12 @@ def run_analysis(
         all_findings = aggregate_findings(all_findings)
         config["findings_raw"] = raw_findings() or list(all_findings)
         if normalize_presentation(
-                config.get("presentation", "new")) == "legacy":
-            for line in render_findings(all_findings, "legacy",
+                config.get("presentation", "new")) != "simplified":
+            for line in render_findings(
+                all_findings, config.get("presentation", "new"),
                                         display_width(console)):
                 progress.print(
-                    "  " + line.replace("[", "(").replace("]", ")")
+                    "  " + line.replace("[", "\\[")
                     if line else "")
         # MITRE Mapping at the end
         if "mitre" in selected_modules or config.get("mitre_mode"):
@@ -307,7 +312,7 @@ def check_synthetic(pcap_path, config, console, treat_as_real=False):
     config["synthetic_notice"] = modules.synthetic.format_notice(assessment)
     console.print()
     for line in config["synthetic_notice"].splitlines():
-        console.print("  [bold yellow]" + line.replace("[", "(").replace("]", ")") + "[/]")
+        console.print("  [bold yellow]" + line.replace("[", "\\[") + "[/]")
     console.print()
     if modules.synthetic.decision(assessment) == "auto":
         console.print("  [dim]Near-total suspicion with many independent signals: "
@@ -512,7 +517,7 @@ def main():
                 modules.extractable.format_list(files),
                 "new" if args.list_files else config.get("presentation", "new"),
                 display_width(console)):
-            console.print("  " + line.replace("[", "(").replace("]", ")"))
+            console.print("  " + line.replace("[", "\\["))
     selection = args.extract_files
     if files and selection is None and not _simplified and \
             console.is_terminal and sys.stdin.isatty():

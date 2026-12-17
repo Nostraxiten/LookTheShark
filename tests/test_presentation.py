@@ -94,17 +94,36 @@ def test_legacy_separates_sections_without_losing_data():
             assert line in text
 
 
-def test_new_presentation_is_the_flowing_story():
+def test_new_presentation_is_segmented_in_numbered_parts():
     lines = render_story(STORY, "new")
-    assert "\n".join(lines).strip() == STORY.strip()
-    assert "=" * 64 not in lines
+    text = "\n".join(lines)
+    # Super tech gives everything, but segmented in numbered parts,
+    # in order, without losing a single original line.
+    parts = [line for line in lines if "PART " in line]
+    assert parts == [
+        "  PART 1/8 - VERDICT IN PLAIN WORDS",
+        "  PART 2/8 - DEVICES TO WATCH",
+        "  PART 3/8 - THE STORY, DEVICE BY DEVICE",
+        "  PART 4/8 - THE HUNT",
+        "  PART 5/8 - COVERAGE: WHAT WAS READ, WHAT WAS NOT",
+    ]
+    for line in STORY.splitlines():
+        if line.strip() and line.strip() not in (
+                "SIMPLIFIED", "SUMMARY - DEVICES TO WATCH",
+                "CAPTURE STORY", "FLAG CANDIDATES",
+                "PROTOCOL COVERAGE"):
+            assert line in text
+    assert "[1] SIMPLIFIED" in text
+    assert "[5] PROTOCOL COVERAGE" in text
 
 
 def test_simplified_presentation_only_few_data():
     shown = "\n".join(render_story(STORY, "simplified"))
     assert shown.startswith("SIMPLIFIED")
-    assert "Spoofing: yes" in shown
-    assert "Attacks on the network:" in shown
+    assert "1. Spoofing: yes" in shown
+    assert "2. Attacks on the network:" in shown
+    assert "3. Devices:" in shown
+    assert "6. Where each device goes:" in shown
     assert "ARP spoofing" in shown
     assert "IMPRESORA-02 | 192.168.40.107 | b8:27:eb:f9:2f:04" in shown
     assert "demo | demo123" in shown

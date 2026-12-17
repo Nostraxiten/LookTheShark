@@ -28,6 +28,9 @@ _COMMON_TOKENS = {
     b"mozilla", b"accept", b"connection", b"keep", b"alive", b"data",
     b"true", b"false", b"null", b"index", b"html", b"text",
     b"krbtgt", b"kerberos", b"realm", b"principal", b"ticket",
+    b"application", b"image", b"audio", b"video", b"multipart",
+    b"charset", b"boundary", b"cache", b"control", b"cookie",
+    b"session", b"request", b"response", b"message", b"protocol",
 }
 # Rare/experimental option identifiers worth naming wherever they sit.
 _RARE_TCP_OPTIONS = {8: "TCP timestamps (normal)", 34: "TCP Fast Open",
@@ -168,7 +171,10 @@ def _plausible_flag(text):
 # (mDNS, SSDP, Spotify Connect...) are protocol, not covert keys.
 _KNOWN_SERVICE_PORTS = {1900, 3702, 5353, 5355, 57621, 1194, 4500,
                         51820, 3389, 3306, 5432, 6379, 27017, 11211,
-                        3478, 5349}  # STUN/TURN: tailnode etc. is protocol
+                        3478, 5349,  # STUN/TURN: tailnode is protocol
+                        1812, 1813, 161, 162, 389, 445, 5060, 6667,
+                        1434, 9200, 631, 554, 102, 50051, 4840, 5672,
+                        20000, 2049, 1883, 8883, 4433}
 
 
 def _is_standard_router_alert(fr, value, raw=None):
@@ -898,7 +904,9 @@ def hunt(frames, max_groups=400, sample_per_group=200,
                        "TCP/5060", "UDP/5060", "UDP/161", "UDP/162",
                        "TCP/88", "UDP/88", "TCP/179", "TCP/502",
                        "TCP/2049", "TCP/27017", "TCP/4840", "TCP/5672",
-                       "TCP/20000",
+                       "TCP/20000", "UDP/1812", "UDP/1813",
+                       "TCP/6667", "UDP/1434", "TCP/9200", "TCP/631",
+                       "TCP/554", "TCP/102", "UDP/4433",
                        # Discovery protocols: constant tokens there
                        # are the protocol talking, not a covert key.
                        "UDP/5353", "UDP/57621", "UDP/1900", "UDP/3702",
@@ -925,6 +933,18 @@ def hunt(frames, max_groups=400, sample_per_group=200,
             min(len(payloads), 50)
         # Short random payloads cap out near 6 bits/byte by sample
         # size alone; 5.2 with low readability already means noise.
+        # A banner/record signature proves a known encrypted
+        # service even on ephemeral ports (SSH/DTLS/TLS moved):
+        # its ciphertext is not "encrypted without a key" news.
+        _signed_encrypted = any(
+            p.startswith(b"SSH-") or
+            (len(p) >= 13 and p[0] in (20, 21, 22, 23) and
+             p[1:3] in (b"\xfe\xff", b"\xfe\xfd", b"\xfe\xfc")) or
+            (len(p) >= 5 and p[0] in (20, 21, 22, 23) and p[1] == 3
+             and p[2] <= 4)
+            for p in payloads[:50])
+        if _signed_encrypted:
+            continue
         looks_encrypted = avg_entropy >= 5.2 and readable < 0.75
         if looks_encrypted and proto not in _known_encrypted and \
                 proto not in _known_readable:
