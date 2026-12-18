@@ -341,7 +341,7 @@ def check_synthetic(pcap_path, config, console, treat_as_real=False):
 
 def main():
     parser = argparse.ArgumentParser(description="LookingTheShark — Forensic translator for network captures")
-    parser.add_argument("--file", help=".pcap/.pcapng file to analyze")
+    parser.add_argument("--file", help=".pcap/.pcapng/.cap/.btsnoop file to analyze")
     parser.add_argument("--modules", help="Modules to execute (comma-separated)")
     parser.add_argument("--deep", action="store_true", help="Enable behavioral heuristics")
     parser.add_argument("--baseline", help="Normal network baseline profile in JSON")

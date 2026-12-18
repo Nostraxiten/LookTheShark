@@ -42,6 +42,12 @@ class Frame:
         "icmp_type", "icmp_id", "icmp_seq", "option_values", "dhcp_opts", "dhcp_xid",
         "dns_id", "dns_qr", "dns_qname", "dns_answers", "options",
         "ip_frag_offset", "ip_frag_more", "ip_payload",
+        "bt_protocol", "bt_detail", "bt_addr", "bt_peer", "bt_name",
+        "bt_handle", "bt_cid", "bt_psm", "bt_opcode", "bt_event",
+        "bt_direction", "bt_malformed", "bt_uuids", "bt_att_opcode",
+        "bt_smp_code", "bt_l2cap_code", "bt_encryption",
+        "bt_pairing_io", "bt_pin_length", "bt_link_key_type",
+        "bt_adv_type", "bt_rssi", "bt_channel",
     )
 
     def __init__(self):
@@ -78,6 +84,29 @@ class Frame:
         self.ip_frag_offset = 0   # byte offset when IP-fragmented
         self.ip_frag_more = False  # MF flag / more fragments follow
         self.ip_payload = b""     # raw IP payload, fragmented packets only
+        self.bt_protocol = ""
+        self.bt_detail = ""
+        self.bt_addr = ""
+        self.bt_peer = ""
+        self.bt_name = ""
+        self.bt_handle = -1
+        self.bt_cid = -1
+        self.bt_psm = -1
+        self.bt_opcode = -1
+        self.bt_event = -1
+        self.bt_direction = ""
+        self.bt_malformed = ""
+        self.bt_uuids = ()
+        self.bt_att_opcode = -1
+        self.bt_smp_code = -1
+        self.bt_l2cap_code = -1
+        self.bt_encryption = -1
+        self.bt_pairing_io = -1
+        self.bt_pin_length = -1
+        self.bt_link_key_type = -1
+        self.bt_adv_type = -1
+        self.bt_rssi = None
+        self.bt_channel = -1
 
 
 def _mac(raw):
@@ -340,7 +369,43 @@ def _parse_ip(frame, data):
         _parse_l4(frame, proto, data[offset:])
 
 
-def parse_frame(raw, linktype, when):
+def _apply_bluetooth(frame, info):
+    frame.bt_protocol = info.get("protocol", "Bluetooth")
+    frame.bt_detail = info.get("detail", "")
+    frame.bt_addr = info.get("addr", "")
+    frame.bt_peer = info.get("peer", "")
+    frame.bt_name = info.get("name", "")
+    frame.bt_handle = info.get("handle", -1)
+    frame.bt_cid = info.get("cid", -1)
+    frame.bt_psm = info.get("psm", -1)
+    frame.bt_opcode = info.get("opcode", -1)
+    frame.bt_event = info.get("event", -1)
+    frame.bt_direction = info.get("direction", "")
+    frame.bt_malformed = info.get("malformed", "")
+    frame.bt_uuids = tuple(info.get("uuids", ()))
+    frame.bt_att_opcode = info.get("att_opcode", -1)
+    frame.bt_smp_code = info.get("smp_code", -1)
+    frame.bt_l2cap_code = info.get("l2cap_code", -1)
+    frame.bt_encryption = info.get("encryption", -1)
+    frame.bt_pairing_io = info.get("pairing_io", -1)
+    frame.bt_pin_length = info.get("pin_length", -1)
+    frame.bt_link_key_type = info.get("link_key_type", -1)
+    frame.bt_adv_type = info.get("adv_type", -1)
+    frame.bt_rssi = info.get("rssi")
+    frame.bt_channel = info.get("channel", -1)
+    frame.payload = bytes(info.get("payload", b""))[:8192]
+    frame.payload_len = len(info.get("payload", b""))
+    if info.get("eth_src"):
+        frame.eth_src = info["eth_src"]
+    if info.get("eth_dst"):
+        frame.eth_dst = info["eth_dst"]
+    if info.get("ip_payload"):
+        frame.eth_type = 0x0800 if info["ip_payload"][0] >> 4 == 4 else 0x86DD
+        _parse_ip(frame, info["ip_payload"])
+    return info
+
+
+def parse_frame(raw, linktype, when, direction=""):
     frame = Frame()
     frame.time = when
     frame.length = len(raw)
@@ -392,6 +457,9 @@ def parse_frame(raw, linktype, when):
             return frame
         frame.eth_type = 0x0800 if len(raw) > 4 and raw[4] >> 4 == 4 else 0x86DD
         _parse_ip(frame, raw[4:])
+    elif linktype in (187, 201, 251, 254, 256):
+        from modules.bluetooth import parse_bluetooth
+        _apply_bluetooth(frame, parse_bluetooth(raw, linktype, direction))
     else:
         raise UnsupportedCapture(f"linktype {linktype}")
     return frame
@@ -462,6 +530,71 @@ def _iter_pcapng(data):
         offset += block_len
 
 
+def _looks_like_hcidump(data):
+    offset = 0
+    count = 0
+    while offset + 12 <= len(data) and count < 8:
+        length, incoming = struct.unpack_from("<HB", data, offset)
+        ts_sec, ts_usec = struct.unpack_from("<II", data, offset + 4)
+        if length == 0 or length > 4096 or incoming not in (0, 1):
+            return False
+        if ts_usec >= 1000000 or not 946684800 <= ts_sec <= 4102444800:
+            return False
+        if offset + 12 + length > len(data):
+            return False
+        if data[offset + 12] not in (1, 2, 3, 4, 5):
+            return False
+        offset += 12 + length
+        count += 1
+    return count >= 2 and offset <= len(data)
+
+
+def _iter_hcidump(data):
+    offset = 0
+    while offset + 12 <= len(data):
+        length, incoming = struct.unpack_from("<HB", data, offset)
+        ts_sec, ts_usec = struct.unpack_from("<II", data, offset + 4)
+        offset += 12
+        if length > len(data) - offset:
+            break
+        raw = data[offset:offset + length]
+        direction = "controller to host" if incoming else "host to controller"
+        yield raw, 187, ts_sec + ts_usec / 1e6, offset + length, direction
+        offset += length
+
+
+def _iter_btsnoop(data):
+    if len(data) < 16 or data[:8] != b"btsnoop\x00":
+        raise UnsupportedCapture("not a btsnoop capture")
+    version, datalink = struct.unpack_from(">II", data, 8)
+    if version != 1:
+        raise UnsupportedCapture(f"btsnoop version {version}")
+    offset = 16
+    while offset + 24 <= len(data):
+        orig_len, incl_len, flags, _drops, ts_usec = struct.unpack_from(
+            ">IIIIq", data, offset)
+        offset += 24
+        if incl_len > len(data) - offset:
+            break
+        raw = data[offset:offset + incl_len]
+        when = (ts_usec - 0x00DCDDB30F2F8000) / 1e6
+        direction = "controller to host" if flags & 1 else "host to controller"
+        if datalink == 1002:
+            yield raw, 187, when, offset + incl_len, direction
+        elif datalink == 1001:
+            packet_type = 0x04 if flags & 2 and flags & 1 else \
+                0x01 if flags & 2 else 0x02
+            yield bytes([packet_type]) + raw, 187, when, offset + incl_len, direction
+        elif datalink == 2001:
+            adapter_id = flags >> 16
+            opcode = flags & 0xFFFF
+            monitor = struct.pack(">HH", adapter_id, opcode) + raw
+            yield monitor, 254, when, offset + incl_len, direction
+        else:
+            raise UnsupportedCapture(f"btsnoop datalink {datalink}")
+        offset += incl_len
+
+
 def _iter_netmon(data):
     """Microsoft Network Monitor 1.x/2.x (.cap, GMBU/RTSS).
 
@@ -516,10 +649,14 @@ def read_frames(path, progress_cb=None):
     with open(path, "rb") as fh:
         data = fh.read()
     total_bytes = len(data)
-    if data[:4] in (b"GMBU", b"RTSS"):
+    if data[:8] == b"btsnoop\x00":
+        records = _iter_btsnoop(data)
+    elif data[:4] in (b"GMBU", b"RTSS"):
         records = _iter_netmon(data)
     elif data[:4] == b"\x0a\x0d\x0d\x0a":
         records = _iter_pcapng(data)
+    elif _looks_like_hcidump(data):
+        records = _iter_hcidump(data)
     else:
         records = _iter_pcap(data)
     frames = []
@@ -527,13 +664,76 @@ def read_frames(path, progress_cb=None):
                "tcp_port": Counter(), "udp_port": Counter(),
                "ethertype": Counter(), "ip_proto": Counter()}
     started = time.perf_counter()
-    for raw, linktype, when, done in records:
-        frame = parse_frame(raw, linktype, when)
+    bluetooth_channels = {}
+    bluetooth_fragments = {}
+    for record in records:
+        raw, linktype, when, done = record[:4]
+        direction = record[4] if len(record) > 4 else ""
+        frame = parse_frame(raw, linktype, when, direction)
+        if frame.bt_protocol:
+            from modules.bluetooth import parse_bluetooth, parse_l2cap_payload
+            info = parse_bluetooth(raw, linktype, direction)
+            if info.get("psm", -1) >= 0 and info.get("l2cap_code") == 2 \
+                    and info.get("scid", -1) >= 0:
+                bluetooth_channels[(frame.bt_handle, info["scid"])] = info["psm"]
+            if info.get("l2cap_code") == 3:
+                known_psm = bluetooth_channels.get(
+                    (frame.bt_handle, info.get("scid", -1)), -1)
+                if known_psm >= 0:
+                    for cid in (info.get("scid", -1), info.get("dcid", -1)):
+                        if cid >= 0:
+                            bluetooth_channels[(frame.bt_handle, cid)] = known_psm
+            known_psm = bluetooth_channels.get(
+                (frame.bt_handle, frame.bt_cid), -1)
+            if known_psm >= 0 and frame.bt_protocol == "Bluetooth L2CAP" \
+                    and frame.bt_l2cap_code < 0:
+                _apply_bluetooth(frame, parse_l2cap_payload(
+                    bytes(frame.payload), known_psm, info))
+            from modules.bluetooth import acl_parts, parse_l2cap
+            parts = acl_parts(raw, linktype)
+            if parts:
+                acl_handle, packet_boundary, acl_payload = parts
+                if packet_boundary in (0, 2) and len(acl_payload) >= 4:
+                    declared = struct.unpack_from("<H", acl_payload, 0)[0]
+                    if declared > len(acl_payload) - 4:
+                        bluetooth_fragments[acl_handle] = [
+                            frame, bytearray(acl_payload), declared + 4,
+                            known_psm]
+                        if "length exceeds" in frame.bt_malformed:
+                            frame.bt_malformed = ""
+                            frame.bt_detail = frame.bt_detail.split(
+                                "; malformed:")[0]
+                        frame.bt_detail += "; L2CAP fragment"
+                elif packet_boundary == 1 and acl_handle in bluetooth_fragments:
+                    pending = bluetooth_fragments[acl_handle]
+                    pending[1].extend(acl_payload)
+                    frame.bt_detail = (
+                        "HCI ACL continuation completing an L2CAP PDU "
+                        f"on handle 0x{acl_handle:03x}")
+                    if len(pending[1]) >= pending[2]:
+                        first_frame = pending[0]
+                        complete = bytes(pending[1][:pending[2]])
+                        complete_info = parse_bluetooth(
+                            bytes([0x02]) + struct.pack(
+                                "<HH", acl_handle, len(complete)) + complete,
+                            187, first_frame.bt_direction)
+                        if pending[3] >= 0 and \
+                                complete_info.get("protocol") == "Bluetooth L2CAP" \
+                                and complete_info.get("l2cap_code", -1) < 0:
+                            complete_info = parse_l2cap_payload(
+                                complete[4:], pending[3], complete_info)
+                        _apply_bluetooth(first_frame, complete_info)
+                        first_frame.bt_detail += " (reassembled from ACL fragments)"
+                        del bluetooth_fragments[acl_handle]
         frames.append(frame)
         if frame.eth_src:
             buckets["device"][frame.eth_src] += 1
+        elif frame.bt_addr:
+            buckets["device"][frame.bt_addr] += 1
         buckets["ethertype"][frame.eth_type] += 1
-        if frame.arp_op >= 0:
+        if frame.bt_protocol:
+            buckets["protocol"]["bluetooth"] += 1
+        elif frame.arp_op >= 0:
             buckets["protocol"]["arp"] += 1
         elif frame.ip_src:
             buckets["ip_proto"][frame.ip_proto] += 1

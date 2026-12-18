@@ -82,70 +82,99 @@ def detect_portscan(packets, window_seconds: float = 2.0, port_threshold: int = 
     return findings
 
 
-def detect_beaconing(packets, max_variance: float = 0.1, min_connections: int = 10) -> List[Finding]:
-    """Detects beaconing (C2): connections to same destination at regular intervals."""
+def detect_beaconing(packets, max_variance: float = 0.2, min_connections: int = 10) -> List[Finding]:
     findings = []
-    
-    # pair (src, dst, dstport) -> list(timestamps)
     conns = defaultdict(list)
-    
+    seen = set()
     for pkt in packets:
-        if not hasattr(pkt, "tcp"): continue
-        
-        # Only SYN flags
-        flags = safe_get_attr(pkt, "tcp", "flags")
-        try:
-            if int(flags, 16) != 2: continue
-        except Exception:
+        src = getattr(pkt, "ip_src", "") or safe_get_attr(pkt, "ip", "src")
+        dst = getattr(pkt, "ip_dst", "") or safe_get_attr(pkt, "ip", "dst")
+        if not src or not dst:
             continue
-            
-        src = safe_get_attr(pkt, "ip", "src")
-        dst = safe_get_attr(pkt, "ip", "dst")
-        dport = safe_get_attr(pkt, "tcp", "dstport")
-        ts = _parse_time(getattr(pkt, "sniff_time", ""))
-        
-        if src and dst and ts:
-            conns[(src, dst, dport)].append(ts)
-            
-    for (src, dst, dport), times in conns.items():
-        if len(times) < min_connections:
+        when = getattr(pkt, "time", None)
+        if when is None:
+            parsed = _parse_time(getattr(pkt, "sniff_time", ""))
+            when = parsed.timestamp() if parsed else None
+        if when is None:
             continue
-            
-        times.sort()
-        intervals = [(times[i] - times[i-1]).total_seconds() for i in range(1, len(times))]
-        
-        if intervals:
-            avg_interval = sum(intervals) / len(intervals)
-            if avg_interval > 0:
-                # Check variance
-                regular_count = sum(1 for i in intervals if abs(i - avg_interval) / avg_interval <= max_variance)
-                
-                if regular_count / len(intervals) > 0.8:
-                    # Regularity alone is not C2: updates, telemetry
-                    # and sync are periodic too. Name the pattern,
-                    # never claim command and control from a clock.
-                    findings.append(Finding(
-                        title=f"Periodic connections towards {dst}:{dport} (beacon shape, C2 not claimed)",
-                        description=(
-                            f"Detected {len(times)} regular connections "
-                            f"every ~{avg_interval:.1f} seconds. That is a "
-                            f"beacon shape; legitimate update checks, "
-                            f"telemetry and sync do the same, so C2 is "
-                            f"not claimed from regularity alone. "
-                            f"Review manually."
-                        ),
-                        severity="medium",
-                        confidence=Confidence.MEDIUM,
-                        module=MODULE_ID,
-                        evidence=f"{src} -> {dst}:{dport} ({len(times)} times)",
-                        pattern="beaconing",
-                        interpretation=(
-                            "Command and Control (C2) Beaconing | "
-                            "Periodic heartbeat connections with low time variance to a fixed destination IP and port | "
-                            "Legitimate NTP synchronization, cloud telemetry, software update checks, or monitoring agents"
-                        )
-                    ))
-                    
+        protocol = ""
+        dport = None
+        if getattr(pkt, "tcp_sport", -1) >= 0:
+            flags = getattr(pkt, "tcp_flags", 0) or 0
+            if flags == 0x02 or getattr(pkt, "payload_len", 0):
+                protocol = "TCP"
+                dport = pkt.tcp_dport
+        elif getattr(pkt, "udp_sport", -1) >= 0:
+            if getattr(pkt, "payload_len", 0) and pkt.udp_dport not in (
+                    53, 67, 68, 137, 138, 1900, 5353, 5355):
+                protocol = "UDP"
+                dport = pkt.udp_dport
+        elif hasattr(pkt, "tcp"):
+            flags = safe_get_attr(pkt, "tcp", "flags")
+            try:
+                if int(flags, 16) != 2:
+                    continue
+            except Exception:
+                continue
+            protocol = "TCP"
+            dport = safe_get_attr(pkt, "tcp", "dstport")
+        if not protocol or dport is None:
+            continue
+        identity = (src, dst, protocol, dport, round(float(when), 2),
+                    getattr(pkt, "tcp_seq", 0),
+                    getattr(pkt, "payload_len", 0))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        conns[(src, dst, protocol, dport)].append(float(when))
+    for (src, dst, protocol, dport), times in conns.items():
+        times = sorted(set(times))
+        bursts = []
+        for when in times:
+            if not bursts or when - bursts[-1] > 2.0:
+                bursts.append(when)
+        if len(bursts) < min_connections:
+            continue
+        intervals = [later - earlier
+                     for earlier, later in zip(bursts, bursts[1:])
+                     if later - earlier > 1.0]
+        if len(intervals) < min_connections - 1:
+            continue
+        ordered = sorted(intervals)
+        median_interval = ordered[len(ordered) // 2] if len(ordered) % 2 \
+            else (ordered[len(ordered) // 2 - 1]
+                  + ordered[len(ordered) // 2]) / 2
+        if median_interval < 2.0:
+            continue
+        deviations = sorted(abs(value - median_interval)
+                            for value in intervals)
+        mad = deviations[len(deviations) // 2] if len(deviations) % 2 \
+            else (deviations[len(deviations) // 2 - 1]
+                  + deviations[len(deviations) // 2]) / 2
+        tolerance = max(1.0, median_interval * max_variance)
+        regular_count = sum(1 for value in intervals
+                            if abs(value - median_interval) <= tolerance)
+        if mad / median_interval > 0.20 and \
+                regular_count / len(intervals) < 0.75:
+            continue
+        findings.append(Finding(
+            title=f"Periodic {protocol} connections towards {dst}:{dport} (beacon shape, C2 not claimed)",
+            description=(
+                f"Detected {len(bursts)} regular {protocol} bursts "
+                f"every ~{median_interval:.1f} seconds "
+                f"({regular_count}/{len(intervals)} intervals within "
+                f"{tolerance:.1f} s of the median, jitter tolerated). "
+                "That is a beacon shape; legitimate update checks, "
+                "telemetry and sync do the same, so C2 is not claimed "
+                "from regularity alone. Review manually."),
+            severity="medium", confidence=Confidence.MEDIUM,
+            module=MODULE_ID,
+            evidence=f"{src} -> {dst}:{dport} {protocol} ({len(bursts)} bursts)",
+            pattern="beaconing",
+            interpretation=(
+                "Command and Control (C2) Beaconing | "
+                "Periodic heartbeat connections with low time variance to a fixed destination IP and port | "
+                "Legitimate NTP synchronization, cloud telemetry, software update checks, or monitoring agents")))
     return findings
 
 

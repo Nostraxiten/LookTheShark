@@ -14,7 +14,8 @@ from rich.align import Align
 # ──────────────────────────────────────────────────────
 # Framework version
 # ──────────────────────────────────────────────────────
-VERSION    = "1.0.0"
+VERSION    = "3.0.0"
+RELEASE    = "LookTheShark 3.0.0 Fenix"
 AUTHOR     = "@nostraxiten"
 TAGLINE    = "Forensic translator for network captures"
 DISCLAIMER = "Analyze only own or authorized captures"
@@ -76,7 +77,7 @@ def show_banner(console: Console) -> None:
     console.print()
     console.print(
         Align.center(
-            f"[bold cyan]LookingTheShark[/] [dim]v{VERSION}[/]  [color(240)]|[/]  "
+            f"[bold cyan]{RELEASE}[/]  [color(240)]|[/]  "
             f"[bold white]{TAGLINE}[/]"
         )
     )

@@ -151,9 +151,12 @@ def test_aggregate_findings_no_identical_duplicates():
 
 
 def test_blacklist_summary_first():
+    import pytest
     from modules import story as story_mod
-    text, _, _, _ = story_mod.analyze(
-        "/home/hatch/workspace/user/files/donde_esta_wally.pcap")
+    path = "/home/hatch/workspace/user/files/donde_esta_wally.pcap"
+    if not os.path.exists(path):
+        pytest.skip("local capture fixture is not in the repository")
+    text, _, _, _ = story_mod.analyze(path)
     # SIMPLIFIED (plain words) first, then the blacklist summary,
     # both before the auditor detail.
     assert text.splitlines()[0] == "SIMPLIFIED"

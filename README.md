@@ -15,13 +15,13 @@
 
 ## Overview
 
-**Looktheshark** translates network captures (.pcap and .pcapng) into a readable story. It does not dump packets at you. It tells you which devices were on the network, what each one did, what does not add up, and what is worth looking at first, with the evidence next to every claim.
+**Looktheshark** translates network captures (.pcap, .pcapng, Bluetooth HCI/BLE captures, BlueZ hcidump `.cap` and btsnoop) into a readable story. It does not dump packets at you. It tells you which devices were on the network, what each one did, what does not add up, and what is worth looking at first, with the evidence next to every claim.
 
 The pcap can lie. Looktheshark does not: every finding carries its evidence, a confidence level, and the legitimate alternative when one exists. What it cannot translate, it counts and names. Nothing passes in silence.
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-**Current release: Looktheshark 2.3.0 Fénix.** Major updates carry a name. Fénix is the corpus-trained release: real public captures were used to segment the interface, widen protocol recognition, and remove false positives found in real traffic. Looktheshark is also the pioneer piece of a future security framework: the capture translator the rest can build around.
+**Current release: LookTheShark 3.0.0 Fenix.** Major updates carry a name. Fenix is the corpus-trained release: real public captures were used to segment the interface, widen protocol recognition, and remove false positives found in real traffic. The 3.0.0 Fenix update was trained against public Bluetooth captures and a public botnet capture: Bluetooth is now read at HCI, BLE link layer, L2CAP, SDP, ATT and SMP level, and botnet/C2 shape detection no longer depends on TLS port 443 alone. Looktheshark is also the pioneer piece of a future security framework: the capture translator the rest can build around.
 
 ## What you get
 
@@ -61,6 +61,7 @@ A `PROTOCOL COVERAGE` section lists protocol families confirmed by payload, resp
 - IoT and industrial: MQTT, CoAP, AMQP, Modbus TCP, DNP3, OPC UA, BACnet.
 - Routing and media: BGP, OSPF, VRRP, SIP, RTP, RTCP, STUN.
 - Tunnels: GRE, VXLAN, Geneve, WireGuard, OpenVPN. Readable tunnel interiors are re-narrated; encrypted interiors are counted.
+- Bluetooth: HCI command/event/ACL/SCO/ISO, HCI H4 with pseudo-header, Linux Monitor, BLE link layer with and without radio pseudo-header, L2CAP signaling and dynamic channels, SDP, ATT, SMP, RFCOMM/HID/AVCTP/AVDTP by PSM, and BNEP with readable inner IP re-narrated as network traffic. BlueZ hcidump `.cap` and btsnoop (H4, H1 and Linux Monitor datalinks) open natively. A value visible at HCI is named as visible at HCI; it is not claimed to have crossed the air unencrypted.
 
 Parsers validate structure before claiming a protocol: a known port with broken structure is named `malformed` with the reason and the readable evidence, at low confidence. Unknown traffic is counted by port and protocol under `PRESENT BUT NOT TRANSLATED BY THE STORY ENGINE`.
 
@@ -70,7 +71,9 @@ When a capture carries files, Looktheshark says so and lists them numbered, with
 
 ### Network attacks, honest confidence
 
-ARP spoofing, DNS spoofing and DHCP rogue are detected by pattern, each with confidence, evidence and the legitimate alternative (failover, migration, conflict). Fénix adds ARP storm/sweep detection, SQL Slammer by exact packet shape, and overlapping IP fragments (teardrop). Cleartext credentials are visible by default in your own labs; redaction is optional, never forced.
+ARP spoofing, DNS spoofing and DHCP rogue are detected by pattern, each with confidence, evidence and the legitimate alternative (failover, migration, conflict). Fenix adds ARP storm/sweep detection, SQL Slammer by exact packet shape, and overlapping IP fragments (teardrop). Cleartext credentials are visible by default in your own labs; redaction is optional, never forced.
+
+Botnet and C2 shape detection is generic, not tied to one sample or one port: periodic small bursts over TCP on any port or UDP, with jitter tolerated through median and MAD instead of a rigid clock; possible C2 only when independent signals combine (unnamed destination, non-standard port, small near-fixed size, sustained bursts, opaque payload); several hosts beaconing to one destination with similar periods; one infected host combining fan-out, failed connections, DNS volume, beaconing, SMTP fan-out, readable IRC session commands, or HTTP with long encoded queries on non-standard ports. Periodicity alone is named `periodic_beacon`, never C2. HTTP structure outranks the port label, so an HTTP POST on TCP 6667 is HTTP, not IRC. Bluetooth findings name legacy PIN pairing, link key delivery at HCI, NoInputNoOutput Just Works pairing, ATT values visible at HCI, identity broadcast in advertising data, repeated L2CAP echo requests and malformed Bluetooth frames, without repeating PIN or link key values.
 
 ### Covert channels and decryption
 
@@ -208,6 +211,8 @@ LookTheShark/
 │   ├── dns_analysis.py       # DNS, DGA, tunneling and exfiltration
 │   ├── layer2_anomalies.py   # ARP/MAC anomalies and spoofing patterns
 │   ├── behavior_heuristics.py# Beaconing and interval analysis
+│   ├── bluetooth.py          # Bluetooth HCI/BLE/L2CAP/SDP/ATT/SMP/BNEP
+│   ├── botnet.py             # Botnet/C2 beacon and infected-host shapes
 │   ├── tls_analysis.py       # TLS session audit
 │   ├── file_extraction.py    # Object extraction and magic bytes
 │   ├── mitre_mapping.py      # MITRE ATT&CK mapping, aggregated
@@ -222,6 +227,17 @@ LookTheShark/
 The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and Looktheshark loads them on the next run.
 
 ## Changelog
+
+### LookTheShark 3.0.0 Fenix
+
+Trained against public captures kept out of git: Wireshark Sample Captures for Bluetooth (`l2ping.cap`, `Bluetooth1.cap`, `tcpdumpBluetooth.pcap`) and the CTU Malware Capture Facility Neris botnet capture (323,154 packets). The previous release failed on hcidump, counted HCI H4 without translating it, and missed the botnet beacons because beacon detection only looked at TLS payloads to port 443 with a rigid clock.
+
+- Bluetooth reader: HCI H4, HCI H4 with pseudo-header, Linux Monitor, BLE link layer, BLE link layer with radio pseudo-header, BlueZ hcidump and btsnoop. HCI commands and events, LE Meta advertising and connection reports, L2CAP signaling with ACL fragment reassembly, dynamic-channel services by PSM (SDP, RFCOMM, BNEP, HID, AVCTP, AVDTP, ATT, EATT), ATT, SMP and BNEP inner IP are translated and counted in protocol coverage, with devices keyed by BD_ADDR.
+- Bluetooth findings with honest limits: legacy PIN pairing and link key delivery at HCI (values never repeated), Just Works pairing from NoInputNoOutput IO capability, ATT values visible at HCI without claiming cleartext over the air, advertising identity broadcast, repeated L2CAP echo requests, and malformed Bluetooth frames named with the reason.
+- Botnet/C2 detection: generic periodic-beacon detection over TCP any port and UDP with jitter tolerance, duplicate-capture and response-direction suppression; possible C2 requires independent signals; fleet botnet shape across hosts; single infected-host shape from combined signals; spam-bot SMTP fan-out; readable IRC C2 session shape; HTTP signature outranks port labels such as 6667.
+- `--deep` beaconing heuristics now use median/MAD jitter tolerance and cover TCP payload bursts and UDP, not only SYN timing.
+- MITRE mapping added for `periodic_beacon`, `c2_beacon`, `botnet_beacon`, `botnet_host`, `smtp_spam_fanout`, `irc_c2` and the Bluetooth patterns.
+- Banner version fixed: the terminal now shows LookTheShark 3.0.0 Fenix instead of the stale 1.0.0.
 
 ### 2.3.0 Fénix
 
@@ -242,4 +258,4 @@ Looktheshark is the pioneer of a future security framework: first the translator
 .venv/bin/python -m pytest tests/ -q
 ```
 
-The suite covers the story engine against lab cases with known ground truth, synthetic detection, protocol families, covert channels with synthetic cases of its own, flag candidates with decoys, aggregation limits and the full-data report.
+The suite covers the story engine against lab cases with known ground truth, synthetic detection, protocol families, Bluetooth HCI/BLE/hcidump/btsnoop parsing, botnet/C2 beacon and infected-host shapes, covert channels with synthetic cases of its own, flag candidates with decoys, aggregation limits and the full-data report.

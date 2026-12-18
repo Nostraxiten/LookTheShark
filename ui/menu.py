@@ -37,7 +37,7 @@ MENU_ITEMS = [
 
 
 
-CAPTURE_EXTS = (".pcap", ".pcapng", ".cap")
+CAPTURE_EXTS = (".pcap", ".pcapng", ".cap", ".btsnoop")
 
 def find_captures(extra_dirs=None):
     """Captures in cwd, Downloads and Desktop, newest first."""
@@ -65,7 +65,7 @@ def filter_captures(captures, fragment):
 
 def prompt_file(console: Console) -> Optional[str]:
     """Requests the pcap file path from the user."""
-    console.print(f"  {ICONS['file']} [bold white]Capture file (.pcap / .pcapng):[/]")
+    console.print(f"  {ICONS['file']} [bold white]Capture file (.pcap / .pcapng / .cap / .btsnoop):[/]")
     console.print("  [dim]Number to pick, a name fragment to search, or drag/paste a path.[/]")
     console.print()
 
@@ -108,8 +108,8 @@ def prompt_file(console: Console) -> Optional[str]:
             continue
 
         ext = os.path.splitext(path)[1].lower()
-        if ext not in (".pcap", ".pcapng"):
-            console.print(f"  {ICONS['warn']} [bold yellow]Unrecognized extension '{ext}'. Expected .pcap or .pcapng.[/]")
+        if ext not in CAPTURE_EXTS:
+            console.print(f"  {ICONS['warn']} [bold yellow]Unrecognized extension '{ext}'. Expected .pcap, .pcapng, .cap or .btsnoop.[/]")
             try:
                 proceed = Confirm.ask("  [dim]Continue anyway?[/]", console=console, default=False)
             except (KeyboardInterrupt, EOFError):

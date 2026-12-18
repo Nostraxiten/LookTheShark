@@ -94,5 +94,83 @@
     "name": "Network Sniffing: Credential & Data Exposure",
     "tactic": "Collection, Discovery",
     "description": "Adversaries may sniff network traffic to collect sensitive data transmitted in cleartext, such as email addresses and identities."
+  },
+  "periodic_beacon": {
+    "id": "T1071",
+    "name": "Application Layer Protocol",
+    "tactic": "Command and Control",
+    "description": "Periodic small bursts to one destination; regularity alone does not prove command and control."
+  },
+  "c2_beacon": {
+    "id": "T1071",
+    "name": "Application Layer Protocol",
+    "tactic": "Command and Control",
+    "description": "Periodic small bursts plus independent signals such as an unnamed destination, a non-standard port and fixed payload size."
+  },
+  "botnet_beacon": {
+    "id": "T1071",
+    "name": "Application Layer Protocol",
+    "tactic": "Command and Control",
+    "description": "Several hosts beaconing to one destination with similar periods, the shared-clock botnet shape."
+  },
+  "botnet_host": {
+    "id": "T1071",
+    "name": "Application Layer Protocol",
+    "tactic": "Command and Control",
+    "description": "One host combining fan-out, failed connections, beaconing and protocol abuse in the infected-host shape."
+  },
+  "smtp_spam_fanout": {
+    "id": "T1071.003",
+    "name": "Mail Protocols",
+    "tactic": "Command and Control",
+    "description": "Direct SMTP fan-out to many destinations at spam-bot scale."
+  },
+  "irc_c2": {
+    "id": "T1071",
+    "name": "Application Layer Protocol",
+    "tactic": "Command and Control",
+    "description": "Readable IRC session commands, a classic botnet control channel shape."
+  },
+  "bluetooth_legacy_pairing": {
+    "id": "T1040",
+    "name": "Network Sniffing",
+    "tactic": "Credential Access",
+    "description": "Legacy Bluetooth PIN pairing material visible at the host-controller interface."
+  },
+  "bluetooth_link_key_exposure": {
+    "id": "T1552",
+    "name": "Unsecured Credentials",
+    "tactic": "Credential Access",
+    "description": "Bluetooth link key material delivered inside a capture at the host-controller interface."
+  },
+  "bluetooth_just_works": {
+    "id": "T1557",
+    "name": "Adversary-in-the-Middle",
+    "tactic": "Credential Access",
+    "description": "Bluetooth pairing with NoInputNoOutput IO capability does not authenticate the peer by user comparison or passkey entry."
+  },
+  "bluetooth_att_visible": {
+    "id": "T1040",
+    "name": "Network Sniffing",
+    "tactic": "Credential Access",
+    "description": "Bluetooth ATT values readable at HCI; visibility in the capture does not by itself prove cleartext over the air."
+  },
+  "bluetooth_advertising_identity": {
+    "id": "T1018",
+    "name": "Remote System Discovery",
+    "tactic": "Discovery",
+    "description": "Bluetooth name or service UUIDs broadcast in advertising or inquiry data."
+  },
+  "bluetooth_l2cap_echo": {
+    "id": "T1018",
+    "name": "Remote System Discovery",
+    "tactic": "Discovery",
+    "description": "Repeated Bluetooth L2CAP echo requests, the l2ping probing shape."
+  },
+  "bluetooth_malformed": {
+    "id": "T1499",
+    "name": "Endpoint Denial of Service",
+    "tactic": "Impact",
+    "description": "Malformed Bluetooth frames whose declared structure does not fit the captured bytes."
   }
 }

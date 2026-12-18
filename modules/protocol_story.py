@@ -977,6 +977,13 @@ def _tunnel_inner(proto, data, frame, depth):
         return "; inner frame could not be parsed (malformed)", None
 
 
+_HTTP_REQUEST_SIGNATURE = re.compile(
+    rb"^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT) "
+    rb"([^ \r\n]+) HTTP/1\.[01]\r?\n")
+_HTTP_RESPONSE_SIGNATURE = re.compile(
+    rb"^HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?\r?\n")
+
+
 def classify(frame, _depth=0):
     """Return dict(proto, status, detail, service_port, client, valid,
     malformed_reason, inner, probe, confirmed, service_status) or None
@@ -989,6 +996,53 @@ def classify(frame, _depth=0):
     at all: shape alone is not evidence (story flow checks do).
     """
     data = frame.payload or b""
+    if getattr(frame, "bt_protocol", "") and not frame.ip_src \
+            and not frame.ip6_src:
+        malformed = getattr(frame, "bt_malformed", "")
+        return {"proto": frame.bt_protocol,
+                "status": "malformed" if malformed else "readable",
+                "detail": frame.bt_detail or frame.bt_protocol,
+                "service_port": frame.bt_psm, "client": True,
+                "valid": not malformed,
+                "malformed_reason": malformed, "inner": None,
+                "probe": False, "confirmed": True,
+                "confirmed_kind": "payload",
+                "service_status": "malformed" if malformed else "readable"}
+    if frame.tcp_sport >= 0 and data \
+            and b"Upgrade: websocket" not in data \
+            and b"Sec-WebSocket-Key" not in data:
+        http_match = _HTTP_REQUEST_SIGNATURE.match(data)
+        request_service = TCP_SERVICES.get(frame.tcp_dport)
+        if request_service and request_service[1] == "encrypted":
+            http_match = None
+        if http_match and (b"\r\nHost:" in data[:2048]
+                           or b"\nHost:" in data[:2048]
+                           or b"\r\n\r\n" in data[:4096]):
+            method = http_match.group(1).decode("ascii")
+            target = http_match.group(2).decode("utf-8", "replace")[:160]
+            return {"proto": "HTTP", "status": "readable",
+                    "detail": f"HTTP {method} {target} on TCP port "
+                              f"{frame.tcp_dport} (signature outranks "
+                              "the port label)",
+                    "service_port": frame.tcp_dport, "client": True,
+                    "valid": True, "malformed_reason": "", "inner": None,
+                    "probe": False, "confirmed": True,
+                    "confirmed_kind": "payload",
+                    "service_status": "readable"}
+        http_response = _HTTP_RESPONSE_SIGNATURE.match(data)
+        response_service = TCP_SERVICES.get(frame.tcp_sport)
+        if response_service and response_service[1] == "encrypted":
+            http_response = None
+        if http_response:
+            return {"proto": "HTTP", "status": "readable",
+                    "detail": f"HTTP response {http_response.group(1).decode('ascii')} "
+                              f"on TCP port {frame.tcp_sport} (signature "
+                              "outranks the port label)",
+                    "service_port": frame.tcp_sport, "client": False,
+                    "valid": True, "malformed_reason": "", "inner": None,
+                    "probe": False, "confirmed": True,
+                    "confirmed_kind": "payload",
+                    "service_status": "readable"}
     # Signature overrides first: the bytes outrank the port guess.
     if data.startswith(b"PRI * HTTP/2.0"):
         return {"proto": "HTTP/2", "status": "readable",

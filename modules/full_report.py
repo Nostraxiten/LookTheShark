@@ -43,8 +43,11 @@ def _packet_lines(packets):
 
     cache = {}
     for index, fr in enumerate(iter_frames(packets), 1):
-        src = fr.ip_src or fr.ip6_src or fr.eth_src or "?"
-        dst = fr.ip_dst or fr.ip6_dst or fr.eth_dst or "?"
+        src = fr.ip_src or fr.ip6_src or fr.eth_src or \
+            getattr(fr, "bt_addr", "") or "Bluetooth host"
+        dst = fr.ip_dst or fr.ip6_dst or fr.eth_dst or \
+            getattr(fr, "bt_peer", "") or getattr(fr, "bt_addr", "") \
+            or "Bluetooth peer"
         if fr.tcp_sport >= 0:
             endpoints = f"{src}:{fr.tcp_sport} -> {dst}:{fr.tcp_dport}"
         elif fr.udp_sport >= 0:
@@ -53,7 +56,10 @@ def _packet_lines(packets):
             endpoints = f"{src} -> {dst}"
         key = (fr.tcp_sport, fr.tcp_dport, fr.tcp_flags,
                fr.udp_sport, fr.udp_dport,
-               fr.ip_proto, fr.ip6_next, fr.eth_type, fr.payload)
+               fr.ip_proto, fr.ip6_next, fr.eth_type, fr.payload,
+               getattr(fr, "bt_protocol", ""),
+               getattr(fr, "bt_detail", ""),
+               getattr(fr, "bt_malformed", ""))
         info = cache.get(key, False)
         if info is False:
             info = classify(fr)
@@ -82,7 +88,10 @@ def _packet_lines(packets):
         else:
             what = f"ethertype 0x{fr.eth_type:04x} not translated"
             status, detail = "not translated", ""
-        readable = _readable(fr.payload)
+        secret_bluetooth = getattr(fr, "bt_pin_length", -1) >= 0 or \
+            getattr(fr, "bt_link_key_type", -1) >= 0 or \
+            getattr(fr, "bt_opcode", -1) == 0x040B
+        readable = "" if secret_bluetooth else _readable(fr.payload)
         line = (f"{index} | {fr.time:.6f} | {endpoints} | {what} | "
                 f"{status} | payload {fr.payload_len} B")
         if detail:

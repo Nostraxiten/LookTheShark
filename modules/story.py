@@ -59,6 +59,7 @@ class Device:
         self.arp_claims = Counter()   # ip claimed with this mac in ARP replies
         self.icmp_targets = Counter()
         self.snmp_targets = Counter()
+        self.bluetooth = False
 
     @property
     def ip(self):
@@ -69,6 +70,10 @@ class Device:
         return next(iter(self.names), "")
 
     def label(self):
+        if self.bluetooth and self.ip == "?":
+            if self.name:
+                return f"Bluetooth {self.name} (BD_ADDR {self.mac})"
+            return f"Bluetooth device (BD_ADDR {self.mac})"
         if self.name:
             return f"{self.ip} (supposed {self.name}, MAC {self.mac})"
         return f"{self.ip} (MAC {self.mac})"
@@ -310,6 +315,13 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             dev.last_seen = when if dev.last_seen is None else max(dev.last_seen, when)
         elif fr.eth_type not in (0x0800, 0x0806) and fr.eth_type:
             untranslated[f"ethertype 0x{fr.eth_type:04x}"] += 1
+        if getattr(fr, "bt_addr", ""):
+            dev = device(fr.bt_addr)
+            dev.bluetooth = True
+            dev.first_seen = when if dev.first_seen is None else min(dev.first_seen, when)
+            dev.last_seen = when if dev.last_seen is None else max(dev.last_seen, when)
+            if fr.bt_name:
+                dev.names.setdefault(fr.bt_name, "Bluetooth advertising or inquiry data")
 
         if fr.dhcp_opts is not None and src_mac:
             dev = device(src_mac)
@@ -499,11 +511,14 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         info = _classify(fr)
         src_ip = fr.ip_src or fr.ip6_src
         dst_ip = fr.ip_dst or fr.ip6_dst
-        if info and (src_ip or fr.eth_type in (0x88CC, 0x8809, 0x888E,
-                                               0x8847, 0x8848, 0x9000)
+        if info and (src_ip or getattr(fr, "bt_protocol", "")
+                     or fr.eth_type in (0x88CC, 0x8809, 0x888E,
+                                        0x8847, 0x8848, 0x9000)
                      or (fr.eth_type <= 1500 and fr.payload[:3] == b"BB\x03")):
-            src_ip = src_ip or src_mac
-            dst_ip = dst_ip or fr.eth_dst
+            src_ip = src_ip or src_mac or getattr(fr, "bt_addr", "") \
+                or "Bluetooth host"
+            dst_ip = dst_ip or fr.eth_dst or getattr(fr, "bt_peer", "") \
+                or getattr(fr, "bt_addr", "") or "Bluetooth peer"
             if fr.tcp_sport >= 0:
                 flow_key = ("tcp", tuple(sorted(
                     [(src_ip, fr.tcp_sport), (dst_ip, fr.tcp_dport)])),
@@ -1517,11 +1532,57 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                                    f"covert-channel shape: {item['title']}", conf)
                     break
 
+
+    bluetooth_result = {"lines": [], "findings": [], "devices": {},
+                        "coverage": {}, "attack_events": []}
+    try:
+        from modules.bluetooth import analyze_frames as _bluetooth_analyze
+        bluetooth_result = _bluetooth_analyze(all_frames)
+    except Exception:
+        pass
+    findings.extend(bluetooth_result["findings"])
+    attack_events.extend(bluetooth_result["attack_events"])
+    for address, item in bluetooth_result["devices"].items():
+        dev = device(address)
+        dev.bluetooth = True
+        if item["name"]:
+            dev.names.setdefault(item["name"],
+                                 "Bluetooth advertising or inquiry data")
+        dev.first_seen = item["first"] if dev.first_seen is None else min(
+            dev.first_seen, item["first"])
+        dev.last_seen = item["last"] if dev.last_seen is None else max(
+            dev.last_seen, item["last"])
+        for detail in item["actions"][:10]:
+            dev.add_action(item["first"], f"Bluetooth: {detail}")
+    try:
+        from modules.botnet import analyze_frames as _botnet_analyze
+        botnet_result = _botnet_analyze(
+            all_frames,
+            named_destinations=set(sni_by_dst) | set(dns_ip_names))
+    except Exception:
+        botnet_result = {"findings": [], "attack_events": [],
+                         "actions": [], "candidates": []}
+    findings.extend(botnet_result["findings"])
+    attack_events.extend(botnet_result["attack_events"])
+    for mac, src, when, text, conf in botnet_result["actions"]:
+        dev = None
+        if mac:
+            dev = device(mac)
+        else:
+            for candidate in devices.values():
+                if candidate.ip == src:
+                    dev = candidate
+                    break
+        if dev is not None:
+            dev.add_action(when, text, conf)
+
     # ── Blacklist summary first: one line per device ──
     interesting = [d for d in devices.values() if d.actions or d.contradictions or d.name]
     danger_words = ("spoofing", "exfiltrates", "cleartext credentials",
                     "reconnaissance", "contradictory DNS")
-    suspect_words = ("possible", "beaconing", "bulk", "rogue", "failed login",
+    suspect_words = ("possible", "beaconing", "botnet", "spam-bot", "C2",
+                     "Just Works", "PIN pairing", "PIN Code", "link key", "Link Key",
+                     "bulk", "rogue", "failed login",
                      "covert-channel", "hex-encoded text decoded",
                      "fragments reassemble", "timing channel",
                      "cleartext Telnet", "cleartext password", "cleartext query",
@@ -1627,11 +1688,15 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     if _devs:
         simplified += _table(
             ["Name", "IP", "MAC"],
-            [(_clean_name(dev.name), dev.ip, dev.mac or "unknown")
+            [(_clean_name(dev.name),
+              "Bluetooth" if dev.bluetooth and dev.ip == "?" else dev.ip,
+              dev.mac or "unknown")
              for dev in _devs])
     else:
         simplified.append("  no devices were seen")
     simplified.append("")
+    if bluetooth_result["lines"]:
+        simplified.extend(bluetooth_result["lines"])
 
     # Users and passwords in plain sight, every one of them.
     simplified.append("Users and passwords in plain sight:")
@@ -1719,8 +1784,10 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         phrase = phrase.split(";")[0].strip()
         if len(phrase) > 140:
             phrase = phrase[:137].rstrip() + "..."
+        identity = (f"BD_ADDR {dev.mac}" if dev.bluetooth
+                    and dev.ip == "?" else f"{dev.ip}, MAC {dev.mac}")
         lines.append(f"[{level}] supposed {dev.name or 'unnamed'} "
-                     f"({dev.ip}, MAC {dev.mac}): {phrase}")
+                     f"({identity}): {phrase}")
     for level in ("DANGEROUS", "SUSPICIOUS", "NORMAL"):
         if hidden_counts[level]:
             lines.append(f"[{level}] and {hidden_counts[level]} more "
@@ -1746,8 +1813,10 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             if story_shown_counts[level] > story_caps[level]:
                 story_hidden += 1
                 continue
+        identity = (f"BD_ADDR {dev.mac}" if dev.bluetooth
+                    and dev.ip == "?" else f"{dev.ip}, MAC {dev.mac}")
         lines.append(f"This device, supposed {dev.name or 'unnamed'} "
-                     f"({dev.ip}, MAC {dev.mac}):")
+                     f"({identity}):")
         if dev.vendor_class:
             lines.append(f"  DHCP fingerprint: {dev.vendor_class}")
         for contra in dev.contradictions:
@@ -1945,8 +2014,10 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             "full-data Markdown.", ""]
     for dev in sorted(devices.values(),
                       key=lambda d: (d.first_seen or 0, d.mac)):
+        identity = (f"BD_ADDR {dev.mac}" if dev.bluetooth
+                    and dev.ip == "?" else f"{dev.ip}, MAC {dev.mac}")
         full.append(f"This device, supposed {dev.name or 'unnamed'} "
-                    f"({dev.ip}, MAC {dev.mac}):")
+                    f"({identity}):")
         if dev.vendor_class:
             full.append(f"  DHCP fingerprint: {dev.vendor_class}")
         for contra in dev.contradictions:
@@ -1956,6 +2027,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         if not dev.actions and not dev.contradictions:
             full.append("  present in the capture, no story action derived")
         full.append("")
+    if bluetooth_result["lines"]:
+        full.extend(bluetooth_result["lines"])
     if mails:
         full.append("EMAILS READ IN CLEARTEXT (all)")
         for mail in sorted(mails, key=lambda m: m["time"]):
