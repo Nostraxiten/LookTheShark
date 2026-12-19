@@ -1,3 +1,4 @@
+import re
 import struct
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -220,8 +221,17 @@ def ad_structures(data):
             break
         kind = data[offset + 1]
         value = data[offset + 2:end]
-        if kind in (0x08, 0x09):
+        if kind in (0x08, 0x09, 0x30):
             name = clean_name(value)
+        elif kind == 0x16 and len(value) >= 2:
+            uuids.append(f"0x{struct.unpack_from('<H', value, 0)[0]:04x}")
+        elif kind == 0x20 and len(value) >= 4:
+            uuids.append(f"0x{struct.unpack_from('<I', value, 0)[0]:08x}")
+        elif kind == 0x21 and len(value) >= 16:
+            raw = value[:16][::-1]
+            uuids.append(
+                f"{raw[:4].hex()}-{raw[4:6].hex()}-{raw[6:8].hex()}-"
+                f"{raw[8:10].hex()}-{raw[10:].hex()}")
         elif kind in (0x02, 0x03):
             for pos in range(0, len(value) - 1, 2):
                 uuids.append(f"0x{struct.unpack_from('<H', value, pos)[0]:04x}")
@@ -760,7 +770,93 @@ def parse_hci(data, direction=""):
     return info
 
 
-def parse_le_ll(data, rssi=None, channel=-1):
+def parse_biginfo(value):
+    if len(value) < 33:
+        return None
+    bits = int.from_bytes(value[:33], "little")
+    fields = {}
+    pos = 0
+    for key, width in (("offset", 14), ("offset_units", 1),
+                       ("iso_interval", 12), ("num_bis", 5),
+                       ("nse", 5), ("bn", 3), ("sub_interval", 20),
+                       ("pto", 4), ("bis_spacing", 20), ("irc", 4),
+                       ("max_pdu", 8), ("rfu", 8), ("seed_aa", 32),
+                       ("sdu_interval", 20), ("max_sdu", 12),
+                       ("base_crc_init", 16), ("channel_map", 37),
+                       ("phy", 3), ("payload_count", 39),
+                       ("framing", 1)):
+        fields[key] = (bits >> pos) & ((1 << width) - 1)
+        pos += width
+    return fields
+
+
+def parse_extended_advertising(payload):
+    result = {"mode": -1, "addr": "", "peer": "", "adi": None,
+              "aux_ptr": None, "sync_info": None, "tx_power": None,
+              "acad": [], "adv_data": b"", "malformed": ""}
+    if not payload:
+        result["malformed"] = "truncated extended advertising header"
+        return result
+    header_len = payload[0] & 0x3F
+    result["mode"] = (payload[0] >> 6) & 0x03
+    if 1 + header_len > len(payload):
+        result["malformed"] = "extended advertising header exceeds PDU"
+        return result
+    result["adv_data"] = payload[1 + header_len:]
+    if header_len == 0:
+        return result
+    flags = payload[1]
+    pos = 2
+    end = 1 + header_len
+    sizes = ((0x01, 6), (0x02, 6), (0x04, 1), (0x08, 2),
+             (0x10, 3), (0x20, 18), (0x40, 1))
+    for flag, size in sizes:
+        if not flags & flag:
+            continue
+        if pos + size > end:
+            result["malformed"] = "truncated extended advertising field"
+            return result
+        field = payload[pos:pos + size]
+        pos += size
+        if flag == 0x01:
+            result["addr"] = bdaddr(field)
+        elif flag == 0x02:
+            result["peer"] = bdaddr(field)
+        elif flag == 0x08:
+            value = struct.unpack_from("<H", field, 0)[0]
+            result["adi"] = (value & 0x0FFF, (value >> 12) & 0x0F)
+        elif flag == 0x10:
+            offset = struct.unpack_from("<H", field, 1)[0]
+            result["aux_ptr"] = {
+                "channel": field[0] & 0x3F,
+                "ca": (field[0] >> 6) & 0x01,
+                "offset_units": (field[0] >> 7) & 0x01,
+                "offset": offset & 0x1FFF,
+                "phy": (offset >> 13) & 0x07}
+        elif flag == 0x20:
+            sync_offset = struct.unpack_from("<H", field, 0)[0]
+            result["sync_info"] = {
+                "offset": sync_offset & 0x1FFF,
+                "offset_units": (sync_offset >> 13) & 0x01,
+                "interval": struct.unpack_from("<H", field, 2)[0],
+                "access_address": struct.unpack_from("<I", field, 9)[0],
+                "crc_init": int.from_bytes(field[13:16], "little"),
+                "event_counter": struct.unpack_from("<H", field, 16)[0]}
+        elif flag == 0x40:
+            result["tx_power"] = struct.unpack("b", field[:1])[0]
+    acad = payload[pos:end]
+    offset = 0
+    while offset + 1 < len(acad):
+        length = acad[offset]
+        if length == 0 or offset + 1 + length > len(acad):
+            break
+        result["acad"].append((acad[offset + 1],
+                                acad[offset + 2:offset + 1 + length]))
+        offset += 1 + length
+    return result
+
+
+def parse_le_ll(data, rssi=None, channel=-1, rf_pdu_type=-1):
     info = base_info("Bluetooth LE")
     info["rssi"] = rssi
     info["channel"] = channel
@@ -775,11 +871,36 @@ def parse_le_ll(data, rssi=None, channel=-1):
     if length > len(data) - 6:
         info["malformed"] = "BLE PDU length exceeds captured bytes"
     info["payload"] = payload
-    if access_address == 0x8E89BED6:
-        pdu_type = header & 0x0F
+    pdu_type = header & 0x0F
+    primary = channel in (0, 12, 39)
+    secondary = (channel >= 0 and not primary) or rf_pdu_type == 1
+    extended = parse_extended_advertising(payload) if pdu_type in (7, 8) else None
+    extended_pdu = pdu_type in (7, 8) and (
+        access_address == 0x8E89BED6 or rf_pdu_type == 1
+        or (rf_pdu_type == -1 and header in (0x07, 0x08)
+            and not extended["malformed"]))
+    if access_address == 0x8E89BED6 or extended_pdu:
         info["adv_type"] = pdu_type
-        name = ADVERTISING_TYPES.get(pdu_type, f"PDU type {pdu_type}")
+        if pdu_type == 8:
+            name = "AUX_CONNECT_RSP"
+        elif pdu_type == 7 and access_address != 0x8E89BED6:
+            name = "AUX_SYNC_IND/AUX_SCAN_RSP"
+        elif pdu_type == 7 and (secondary or extended["sync_info"]
+                                or extended["adv_data"]):
+            name = "AUX_ADV_IND"
+        elif pdu_type == 7:
+            name = "ADV_EXT_IND"
+        elif pdu_type == 5 and secondary:
+            name = "AUX_CONNECT_REQ"
+        elif pdu_type == 3 and secondary:
+            name = "AUX_SCAN_REQ"
+        else:
+            name = ADVERTISING_TYPES.get(pdu_type, f"PDU type {pdu_type}")
         detail = f"BLE {name}"
+        if access_address != 0x8E89BED6:
+            detail += f" access address 0x{access_address:08x}"
+            if pdu_type == 7:
+                detail += " periodic advertising or PAwR response"
         if pdu_type in (0, 1, 2, 4, 6) and len(payload) >= 6:
             info["addr"] = bdaddr(payload[:6])
             detail += f" advertiser {info['addr']}"
@@ -801,15 +922,73 @@ def parse_le_ll(data, rssi=None, channel=-1):
             info["addr"] = bdaddr(payload[:6])
             info["peer"] = bdaddr(payload[6:12])
             detail += f" initiator {info['addr']} advertiser {info['peer']}"
+        elif pdu_type in (7, 8):
+            if extended["malformed"] and not info["malformed"]:
+                info["malformed"] = extended["malformed"]
+            if extended["addr"]:
+                info["addr"] = extended["addr"]
+                detail += f" advertiser {info['addr']}"
+            if extended["peer"]:
+                info["peer"] = extended["peer"]
+                detail += f" target {info['peer']}"
+            if extended["adi"] is not None:
+                detail += (f" advertising data ID 0x{extended['adi'][0]:03x} "
+                           f"set {extended['adi'][1]}")
+            if extended["aux_ptr"]:
+                aux = extended["aux_ptr"]
+                units = 300 if aux["offset_units"] else 30
+                phy = {0: "LE 1M", 1: "LE 2M", 2: "LE Coded"}.get(
+                    aux["phy"], f"PHY {aux['phy']}")
+                detail += (f" AuxPtr channel {aux['channel']} offset "
+                           f"{aux['offset'] * units} us {phy}")
+            if extended["sync_info"]:
+                sync = extended["sync_info"]
+                detail += (f" periodic advertising SyncInfo interval "
+                           f"{sync['interval'] * 1.25:g} ms access address "
+                           f"0x{sync['access_address']:08x} event counter "
+                           f"{sync['event_counter']}")
+            for acad_type, acad_value in extended["acad"]:
+                if acad_type == 0x2C:
+                    big = parse_biginfo(acad_value)
+                    if big:
+                        detail += (f" BIGInfo broadcast isochronous group "
+                                   f"{big['num_bis']} BIS ISO interval "
+                                   f"{big['iso_interval'] * 1.25:g} ms "
+                                   f"Max_PDU {big['max_pdu']} seed access "
+                                   f"address 0x{big['seed_aa']:08x}")
+                elif acad_type == 0x32 and len(acad_value) >= 4:
+                    response_aa = struct.unpack_from("<I", acad_value, 0)[0]
+                    detail += (f" PAwR response slot info response access "
+                               f"address 0x{response_aa:08x}")
+                else:
+                    detail += f" ACAD type 0x{acad_type:02x}"
+            name_value, uuids, tx_power, company = ad_structures(
+                extended["adv_data"])
+            info["name"] = name_value
+            info["uuids"] = uuids
+            info["company"] = company
+            if name_value:
+                detail += f" name {name_value}"
+            if uuids:
+                detail += f" service UUIDs {', '.join(uuids[:6])}"
+            if extended["tx_power"] is not None:
+                detail += f" TX power {extended['tx_power']} dBm"
         if channel >= 0:
             detail += f" RF channel {channel}"
         if rssi is not None:
             detail += f" RSSI {rssi} dBm"
+        if info["malformed"] and "malformed" not in detail:
+            detail += f"; malformed: {info['malformed']}"
         info["detail"] = detail
         return info
     llid = header & 0x03
-    detail = (f"BLE data channel access address 0x{access_address:08x} "
-              f"LLID {llid} {length} bytes")
+    if llid == 0 and length > 0:
+        detail = (f"BLE isochronous data channel (inferred BIS/CIS, "
+                  f"no BIGInfo seen yet) access address "
+                  f"0x{access_address:08x} LLID 0 {length} bytes")
+    else:
+        detail = (f"BLE data channel access address 0x{access_address:08x} "
+                  f"LLID {llid} {length} bytes")
     if llid in (1, 2) and len(payload) >= 4:
         parse_l2cap(payload, info)
         if info["detail"]:
@@ -871,7 +1050,8 @@ def parse_bluetooth(raw, linktype, direction=""):
         signal = struct.unpack("b", raw[1:2])[0]
         flags = struct.unpack_from("<H", raw, 8)[0]
         rssi = signal if flags & 0x0002 else None
-        return parse_le_ll(raw[10:], rssi=rssi, channel=channel)
+        return parse_le_ll(raw[10:], rssi=rssi, channel=channel,
+                           rf_pdu_type=(flags >> 7) & 0x07)
     if linktype == 254:
         if len(raw) < 4:
             info = base_info("Bluetooth Linux Monitor", direction)
@@ -923,14 +1103,86 @@ def analyze_frames(frames):
     if not bt_frames:
         return {"lines": [], "findings": [], "devices": {},
                 "coverage": {}, "attack_events": []}
+    sync_owners = {}
+    response_owners = {}
+    biginfo = None
+    last_advertiser = ""
+    last_aux = None
+    correlated = {}
+    for frame in bt_frames:
+        detail = frame.bt_detail or ""
+        if frame.bt_addr:
+            last_advertiser = frame.bt_addr
+        sync_match = re.search(
+            r"SyncInfo interval [^ ]+ ms access address 0x([0-9a-f]{8})",
+            detail)
+        if sync_match and last_advertiser:
+            sync_owners[sync_match.group(1)] = last_advertiser
+        response_match = re.search(
+            r"PAwR response slot info response access address "
+            r"0x([0-9a-f]{8})", detail)
+        if response_match and last_advertiser:
+            response_owners[response_match.group(1)] = last_advertiser
+        big_match = re.search(
+            r"BIGInfo broadcast isochronous group (\d+) BIS .*"
+            r"Max_PDU (\d+)", detail)
+        if big_match:
+            owner = sync_owners.get(
+                (re.search(r"access address 0x([0-9a-f]{8})", detail)
+                 or [None, ""])[1], last_advertiser)
+            biginfo = {"num_bis": int(big_match.group(1)),
+                       "max_pdu": int(big_match.group(2)),
+                       "owner": owner}
+        if detail.startswith("BLE AUX_ADV_IND"):
+            did_match = re.search(r"advertising data ID (0x[0-9a-f]+)",
+                                  detail)
+            did = did_match.group(1) if did_match else ""
+            if (last_aux and did and did == last_aux[0]
+                    and "SyncInfo" not in detail
+                    and frame.time - last_aux[1] < 0.05):
+                frame.bt_detail = detail.replace(
+                    "BLE AUX_ADV_IND", "BLE AUX_CHAIN_IND", 1)
+            last_aux = (did, frame.time)
+            if last_advertiser and not frame.bt_addr:
+                correlated[id(frame)] = last_advertiser
+        elif detail.startswith("BLE AUX_SYNC_IND/AUX_SCAN_RSP"):
+            aa_match = re.search(r"access address 0x([0-9a-f]{8})", detail)
+            aa = aa_match.group(1) if aa_match else ""
+            if aa in sync_owners:
+                frame.bt_detail = detail.replace(
+                    "BLE AUX_SYNC_IND/AUX_SCAN_RSP",
+                    "BLE AUX_SYNC_IND", 1).replace(
+                    "periodic advertising or PAwR response",
+                    "periodic advertising", 1)
+                correlated[id(frame)] = sync_owners[aa]
+            elif aa in response_owners:
+                frame.bt_detail = detail.replace(
+                    "BLE AUX_SYNC_IND/AUX_SCAN_RSP",
+                    "BLE AUX_SCAN_RSP", 1).replace(
+                    "periodic advertising or PAwR response",
+                    "PAwR response", 1)
+                correlated[id(frame)] = response_owners[aa]
+        elif detail.startswith("BLE isochronous data channel"):
+            if biginfo and frame.payload_len == biginfo["max_pdu"]:
+                frame.bt_detail = detail.replace(
+                    "BLE isochronous data channel (inferred BIS/CIS, "
+                    "no BIGInfo seen yet)",
+                    f"BLE BIS data channel (BIGInfo announced "
+                    f"{biginfo['num_bis']} BIS, Max_PDU "
+                    f"{biginfo['max_pdu']})", 1)
+                if biginfo["owner"]:
+                    correlated[id(frame)] = biginfo["owner"]
     protocols = Counter(frame.bt_protocol for frame in bt_frames)
-    details = Counter(frame.bt_detail for frame in bt_frames
-                      if frame.bt_detail)
+    details = Counter(
+        re.sub(r" RF channel \d+ RSSI -?\d+ dBm$", "",
+               re.sub(r" RF channel \d+$", "", frame.bt_detail))
+        for frame in bt_frames if frame.bt_detail)
     devices = {}
     for frame in bt_frames:
-        if not frame.bt_addr:
+        address = frame.bt_addr or correlated.get(id(frame), "")
+        if not address:
             continue
-        item = devices.setdefault(frame.bt_addr, {
+        item = devices.setdefault(address, {
             "name": "", "first": frame.time, "last": frame.time,
             "count": 0, "uuids": set(), "actions": []})
         item["first"] = min(item["first"], frame.time)
@@ -955,6 +1207,21 @@ def analyze_frames(frames):
         lines.append(f"  and {len(details) - 20} more Bluetooth detail "
                      "kinds, aggregated; there is more in the "
                      "full-data Markdown")
+    periodic = [frame for frame in bt_frames
+                if frame.bt_detail.startswith("BLE AUX_SYNC_IND ")]
+    pawr = [frame for frame in bt_frames
+            if frame.bt_detail.startswith("BLE AUX_SCAN_RSP ")]
+    bis = [frame for frame in bt_frames
+           if frame.bt_detail.startswith("BLE BIS data channel")]
+    if periodic:
+        lines.append(f"  Periodic advertising: {len(periodic)} "
+                     "AUX_SYNC_IND packet(s)")
+    if pawr:
+        lines.append(f"  PAwR responses: {len(pawr)} "
+                     "AUX_SCAN_RSP packet(s)")
+    if bis:
+        lines.append(f"  Broadcast isochronous stream data: {len(bis)} "
+                     "BIS packet(s) after BIGInfo")
     if devices:
         lines.append("  Bluetooth devices seen:")
         for address, item in sorted(devices.items(),

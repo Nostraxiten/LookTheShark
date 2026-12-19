@@ -80,7 +80,14 @@ def _proto_key(fr):
 
 
 def _xor(data, key):
-    return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+    if not data or not key:
+        return bytes(data)
+    if len(key) == 1:
+        return data.translate(bytes(value ^ key[0] for value in range(256)))
+    repeats = (len(data) + len(key) - 1) // len(key)
+    stream = (key * repeats)[:len(data)]
+    return (int.from_bytes(data, "big")
+            ^ int.from_bytes(stream, "big")).to_bytes(len(data), "big")
 
 
 def _plaintext_score(data):
@@ -1099,7 +1106,13 @@ def hunt(frames, max_groups=400, sample_per_group=200,
     ciphertexts.extend(dns_ciphertexts)
     ciphertexts.extend(extra_ciphertexts)
     seen_keys = set()
-    for key, key_evidence, kproto, ksrc, kdst, kwhen in key_candidates:
+    xor_budget = [40_000_000]
+    ordered_keys = sorted(
+        key_candidates,
+        key=lambda item: item[1].startswith("constant identifier"))
+    for key, key_evidence, kproto, ksrc, kdst, kwhen in ordered_keys:
+        if xor_budget[0] <= 0:
+            break
         if key in seen_keys or not key:
             continue
         seen_keys.add(key)
@@ -1117,7 +1130,9 @@ def hunt(frames, max_groups=400, sample_per_group=200,
                     variants.append(_xor(
                         b"".join(body[:cut] for body in data), key))
                 for plain in variants:
-                    # Tie-break towards the longer readable text.
+                    xor_budget[0] -= len(plain)
+                    if xor_budget[0] <= 0:
+                        break
                     score = _plaintext_score(plain) + min(len(plain), 500) / 10000
                     if best is None or score > best[0]:
                         best = (score, proto, plain, fr)
@@ -1128,6 +1143,9 @@ def hunt(frames, max_groups=400, sample_per_group=200,
             # try key alignments at plausible starting offsets.
             for offset in range(0, min(64, len(data) - 8) + 1):
                 plain = _xor(data[offset:offset + 2048], key)
+                xor_budget[0] -= len(plain)
+                if xor_budget[0] <= 0:
+                    break
                 score = _plaintext_score(plain)
                 if best is None or score > best[0]:
                     best = (score, proto, plain, fr)

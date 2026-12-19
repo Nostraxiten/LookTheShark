@@ -1,3 +1,4 @@
+import ipaddress
 import re
 import statistics
 from collections import Counter, defaultdict
@@ -71,8 +72,17 @@ def _periodic_candidates(frames, named_destinations):
         dst = frame.ip_dst or frame.ip6_dst
         if not src or not dst or not frame.payload_len:
             continue
+        try:
+            destination = ipaddress.ip_address(dst)
+        except ValueError:
+            destination = None
+        if destination is not None and (
+                destination.is_multicast or destination.is_unspecified
+                or str(destination) == "255.255.255.255"):
+            continue
         if frame.tcp_sport >= 0:
-            if frame.tcp_dport == 443:
+            if frame.tcp_dport == 443 and not HTTP_REQUEST.match(
+                    bytes(frame.payload[:512])):
                 continue
             if (dst, frame.tcp_dport, src, frame.tcp_sport) in tcp_initiators:
                 continue
@@ -145,6 +155,9 @@ def _periodic_candidates(frames, named_destinations):
                            f"(median {median_size:.0f} bytes)")
         if len(bursts) >= 15:
             signals.append(f"sustained for {len(bursts)} bursts")
+        if readable_http and port == 443:
+            signals.append("cleartext HTTP on the TLS port 443, "
+                           "not a TLS record")
         if not readable_http and port not in known_ports:
             signals.append("opaque payload, not a readable application "
                            "protocol")

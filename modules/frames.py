@@ -40,7 +40,7 @@ class Frame:
         "udp_sport", "udp_dport",
         "arp_op", "arp_hwsrc", "arp_psrc", "arp_hwdst", "arp_pdst",
         "icmp_type", "icmp_id", "icmp_seq", "option_values", "dhcp_opts", "dhcp_xid",
-        "dns_id", "dns_qr", "dns_qname", "dns_answers", "options",
+        "dns_id", "dns_qr", "dns_qname", "dns_qtype", "dns_answers", "options",
         "ip_frag_offset", "ip_frag_more", "ip_payload",
         "bt_protocol", "bt_detail", "bt_addr", "bt_peer", "bt_name",
         "bt_handle", "bt_cid", "bt_psm", "bt_opcode", "bt_event",
@@ -48,6 +48,7 @@ class Frame:
         "bt_smp_code", "bt_l2cap_code", "bt_encryption",
         "bt_pairing_io", "bt_pin_length", "bt_link_key_type",
         "bt_adv_type", "bt_rssi", "bt_channel",
+        "link_protocol", "link_detail",
     )
 
     def __init__(self):
@@ -79,6 +80,7 @@ class Frame:
         self.dns_id = -1
         self.dns_qr = -1
         self.dns_qname = ""
+        self.dns_qtype = -1
         self.dns_answers = ()
         self.options = ()  # (kind, value) rare-option evidence for covert hunt
         self.ip_frag_offset = 0   # byte offset when IP-fragmented
@@ -107,6 +109,8 @@ class Frame:
         self.bt_adv_type = -1
         self.bt_rssi = None
         self.bt_channel = -1
+        self.link_protocol = ""
+        self.link_detail = ""
 
 
 def _mac(raw):
@@ -149,6 +153,8 @@ def _parse_dns(frame, data):
     qname = ""
     for _ in range(qdcount):
         qname, offset = _dns_name(data, offset)
+        if offset + 4 <= len(data):
+            frame.dns_qtype = struct.unpack_from(">H", data, offset)[0]
         offset += 4
         if offset > len(data):
             break
@@ -405,7 +411,82 @@ def _apply_bluetooth(frame, info):
     return info
 
 
+_MPACKET_SMD = {
+    0xD5: "SMD-E express",
+    0xE6: "SMD-S0 initial fragment",
+    0x4C: "SMD-S1 initial fragment",
+    0x7F: "SMD-S2 initial fragment",
+    0xB3: "SMD-S3 initial fragment",
+    0x61: "SMD-C0 continuation fragment",
+    0x52: "SMD-C1 continuation fragment",
+    0x9E: "SMD-C2 continuation fragment",
+    0x2A: "SMD-C3 continuation fragment",
+    0x07: "SMD-V verify",
+    0x19: "SMD-R respond",
+}
+_MPACKET_FRAG_COUNT = {0xE6: 0, 0x4C: 1, 0x7F: 2, 0xB3: 3}
+
+
+def _parse_mpacket(raw, when):
+    frame = Frame()
+    frame.time = when
+    frame.length = len(raw)
+    frame.link_protocol = "IEEE 802.3br mPacket"
+    if len(raw) < 12:
+        frame.link_detail = "mPacket truncated before mData and CRC"
+        frame.payload = raw[:8192]
+        frame.payload_len = len(raw)
+        return frame
+    smd = None
+    header_len = 8
+    frag_count = None
+    preamble = 0
+    while preamble < len(raw) and preamble < 8 and raw[preamble] == 0x55:
+        preamble += 1
+    if 4 <= preamble <= 7 and preamble < len(raw) \
+            and raw[preamble] in _MPACKET_SMD:
+        smd = raw[preamble]
+        header_len = preamble + 1
+        if smd in (0x61, 0x52, 0x9E, 0x2A):
+            if header_len >= len(raw):
+                smd = None
+            else:
+                frag_count = _MPACKET_FRAG_COUNT.get(raw[header_len])
+                header_len += 1
+    if smd is None:
+        frame.link_detail = "mPacket malformed preamble or unknown SMD"
+        frame.payload = raw[8:-4][:8192]
+        frame.payload_len = max(0, len(raw) - 12)
+        return frame
+    mdata = raw[header_len:-4]
+    name = _MPACKET_SMD[smd]
+    if smd in (0x61, 0x52, 0x9E, 0x2A):
+        count = f" #{frag_count}" if frag_count is not None \
+            else f" frag_count 0x{raw[header_len - 1]:02x}"
+        frame.link_detail = f"{name}{count}, {len(mdata)} bytes mData"
+        frame.payload = mdata[:8192]
+        frame.payload_len = len(mdata)
+        return frame
+    if smd in (0x07, 0x19):
+        frame.link_detail = f"{name}, {len(mdata)} bytes mData"
+        frame.payload = mdata[:8192]
+        frame.payload_len = len(mdata)
+        return frame
+    if len(mdata) < 14:
+        frame.link_detail = f"{name} without complete Ethernet header"
+        frame.payload = mdata[:8192]
+        frame.payload_len = len(mdata)
+        return frame
+    inner = parse_frame(mdata, 1, when)
+    inner.length = len(raw)
+    inner.link_protocol = frame.link_protocol
+    inner.link_detail = name
+    return inner
+
+
 def parse_frame(raw, linktype, when, direction=""):
+    if linktype == 274:
+        return _parse_mpacket(raw, when)
     frame = Frame()
     frame.time = when
     frame.length = len(raw)
@@ -754,6 +835,8 @@ def read_frames(path, progress_cb=None):
                 buckets["tcp_port"][frame.tcp_dport] += 1
             elif frame.udp_sport >= 0:
                 buckets["udp_port"][frame.udp_dport] += 1
+        elif frame.link_protocol:
+            buckets["protocol"]["mpacket"] += 1
         else:
             buckets["protocol"]["other"] += 1
         if progress_cb and len(frames) % 2000 == 0:
@@ -845,6 +928,7 @@ def frame_from_scapy(pkt):
             if dns.qd is not None:
                 qd = dns.qd[0] if isinstance(dns.qd, (list, tuple)) else dns.qd
                 frame.dns_qname = qd.qname.decode("utf-8", "replace").rstrip(".")
+                frame.dns_qtype = int(qd.qtype)
         except Exception:
             pass
         try:

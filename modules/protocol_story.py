@@ -1013,7 +1013,8 @@ def classify(frame, _depth=0):
             and b"Sec-WebSocket-Key" not in data:
         http_match = _HTTP_REQUEST_SIGNATURE.match(data)
         request_service = TCP_SERVICES.get(frame.tcp_dport)
-        if request_service and request_service[1] == "encrypted":
+        if request_service and request_service[1] == "encrypted" \
+                and frame.tcp_dport != 443:
             http_match = None
         if http_match and (b"\r\nHost:" in data[:2048]
                            or b"\nHost:" in data[:2048]
@@ -1031,7 +1032,8 @@ def classify(frame, _depth=0):
                     "service_status": "readable"}
         http_response = _HTTP_RESPONSE_SIGNATURE.match(data)
         response_service = TCP_SERVICES.get(frame.tcp_sport)
-        if response_service and response_service[1] == "encrypted":
+        if response_service and response_service[1] == "encrypted" \
+                and frame.tcp_sport != 443:
             http_response = None
         if http_response:
             return {"proto": "HTTP", "status": "readable",

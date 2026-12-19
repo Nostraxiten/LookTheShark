@@ -403,7 +403,9 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             if fr.tcp_flags & 0x04:
                 rst_replies[(fr.ip_src, fr.ip_dst)].append(
                     (when, fr.ip_id))
-            if fr.payload_len and fr.tcp_dport == 443 and src_mac:
+            if fr.payload_len and fr.tcp_dport == 443 and src_mac \
+                    and fr.payload[:1] in (b"\x14", b"\x15", b"\x16",
+                                           b"\x17"):
                 tls_events[(src_mac, fr.ip_src, fr.ip_dst)].append(
                     (when, fr.payload_len))
                 if fr.payload[:1] == b"\x16":
@@ -430,9 +432,11 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                 dns_by_device[src_mac].append((when, fr.dns_qname, fr.ip_dst))
                 _note_domain(fr.ip_src, fr.dns_qname)
                 dns_questions[(fr.ip_src, fr.ip_dst, fr.dns_id,
-                               fr.dns_qname.lower())] = when
+                               fr.dns_qname.lower(),
+                               getattr(fr, "dns_qtype", -1))] = when
             if fr.udp_sport == 53 and fr.dns_qr == 1 and fr.dns_qname and src_mac:
-                key = (fr.ip_dst, fr.ip_src, fr.dns_id, fr.dns_qname.lower())
+                key = (fr.ip_dst, fr.ip_src, fr.dns_id,
+                       fr.dns_qname.lower(), getattr(fr, "dns_qtype", -1))
                 dns_answers[key].append((when, src_mac, fr.ip_src,
                                          fr.dns_answers, fr.ip_ttl))
                 for _ans in fr.dns_answers:
@@ -1183,11 +1187,15 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                     pattern="dns_exfiltration", timestamp=_ts(first)))
 
     # ── DNS spoofing: contradictory or unsolicited answers ──
-    for (client, server, qid, qname), answers in dns_answers.items():
+    for (client, server, qid, qname, qtype), answers in dns_answers.items():
         answer_sets = {a[3] for a in answers if a[3]}
-        responder_macs = {a[1] for a in answers}
-        asked = (client, server, qid, qname) in dns_questions
-        if len(answers) >= 2 and len(answer_sets) >= 2:
+        responder_macs = {a[1] for a in answers if a[1]}
+        asked = (client, server, qid, qname, qtype) in dns_questions
+        disjoint = len(answer_sets) >= 2 and all(
+            not (set(left) & set(right))
+            for index, left in enumerate(answer_sets)
+            for right in list(answer_sets)[index + 1:])
+        if len(answers) >= 2 and disjoint and len(responder_macs) >= 2:
             when = answers[0][0]
             for mac in responder_macs:
                 attack_events.append(
