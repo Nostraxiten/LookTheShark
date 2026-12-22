@@ -131,7 +131,8 @@ def _periodic_candidates(frames, named_destinations):
         regular = sum(1 for value in intervals
                       if abs(value - median_interval) <= tolerance)
         regular_fraction = regular / len(intervals)
-        if mad_ratio > 0.20 and regular_fraction < 0.75:
+        jittered = mad_ratio > 0.20 and regular_fraction < 0.75
+        if jittered and mad_ratio > 0.30:
             continue
         sizes = [item[1] for item in bursts]
         median_size = _median(sizes)
@@ -161,6 +162,8 @@ def _periodic_candidates(frames, named_destinations):
         if not readable_http and port not in known_ports:
             signals.append("opaque payload, not a readable application "
                            "protocol")
+        if jittered and len(signals) < 3:
+            continue
         candidates.append({
             "mac": mac, "src": src, "dst": dst, "protocol": protocol,
             "port": port, "bursts": len(bursts), "when": times[0],
@@ -168,6 +171,7 @@ def _periodic_candidates(frames, named_destinations):
             "regular": regular, "intervals": len(intervals),
             "median_size": median_size, "signals": signals,
             "readable_http": readable_http,
+            "jittered": jittered, "mad_ratio": mad_ratio,
         })
     candidates.sort(key=lambda item: (-len(item["signals"]),
                                       -item["bursts"]))
@@ -182,7 +186,7 @@ def analyze_frames(frames, named_destinations=None):
     candidates = _periodic_candidates(frames, named_destinations)
     shown_candidates = candidates[:12]
     for item in shown_candidates:
-        is_c2 = len(item["signals"]) >= 3
+        is_c2 = len(item["signals"]) >= 3 and not item.get("jittered")
         pattern = "c2_beacon" if is_c2 else "periodic_beacon"
         title = (f"Possible C2 beaconing: {item['src']} -> "
                  f"{item['dst']}:{item['port']}" if is_c2 else
@@ -202,6 +206,14 @@ def analyze_frames(frames, named_destinations=None):
                             "proven by timing alone. Legitimate "
                             "telemetry, update checks and sync clients "
                             "are the alternative.")
+        elif item.get("jittered"):
+            description += (" High timing jitter (MAD/median "
+                            f"{item['mad_ratio']:.2f}), so this stays "
+                            "periodic only and C2 is not claimed. "
+                            "Independent signals: "
+                            + "; ".join(item["signals"])
+                            + ". Legitimate telemetry, update checks "
+                            "and sync clients are the alternative.")
         else:
             description += (" Beacon pattern; regularity alone does "
                             "not claim C2, because updates, telemetry "
@@ -231,6 +243,8 @@ def analyze_frames(frames, named_destinations=None):
                                   item["dst"]))
     fleet_groups = defaultdict(list)
     for item in candidates:
+        if item.get("jittered"):
+            continue
         fleet_groups[(item["dst"], item["protocol"], item["port"])].append(item)
     for (dst, protocol, port), group in fleet_groups.items():
         hosts = {item["src"] for item in group}
@@ -307,7 +321,8 @@ def analyze_frames(frames, named_destinations=None):
                         rb"[0-9a-fA-F%._~!$&'()*+,;=:@/-]+", query):
                     host["http_encoded"] += 1
     beacon_hosts = Counter(item["src"] for item in candidates
-                           if len(item["signals"]) >= 3)
+                           if len(item["signals"]) >= 3
+                           and not item.get("jittered"))
     for src, host in hosts.items():
         signals = []
         strong = []

@@ -106,3 +106,32 @@ def test_periodic_multicast_routing_is_not_botnet_beacon():
         frames.append(frame)
     result = botnet.analyze_frames(frames, set())
     assert not result["candidates"]
+
+
+def jittered_frames(payload, dport=8443):
+    intervals = [32, 88, 45, 76, 38, 84, 52, 68, 34, 86, 48, 72,
+                 40, 80, 55, 65, 36, 84, 50, 70, 42, 78, 60]
+    frames = []
+    when = 1000.0
+    for index in range(24):
+        frames.append(tcp_frame(when, payload, dport=dport,
+                                sport=42000 + index))
+        if index < len(intervals):
+            when += intervals[index]
+    return frames
+
+
+def test_high_jitter_beacon_degrades_to_periodic_not_c2():
+    result = botnet.analyze_frames(
+        jittered_frames(bytes(range(128))), set())
+    patterns = [f.pattern for f in result["findings"]]
+    assert "periodic_beacon" in patterns
+    assert "c2_beacon" not in patterns
+
+
+def test_high_jitter_without_independent_signals_is_discarded():
+    result = botnet.analyze_frames(
+        jittered_frames(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+                        + b"x" * 2000, dport=80),
+        {"203.0.113.9"})
+    assert not result["candidates"]

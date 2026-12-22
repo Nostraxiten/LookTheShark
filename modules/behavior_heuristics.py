@@ -154,7 +154,7 @@ def detect_beaconing(packets, max_variance: float = 0.2, min_connections: int = 
         tolerance = max(1.0, median_interval * max_variance)
         regular_count = sum(1 for value in intervals
                             if abs(value - median_interval) <= tolerance)
-        if mad / median_interval > 0.20 and \
+        if mad / median_interval > 0.30 and \
                 regular_count / len(intervals) < 0.75:
             continue
         findings.append(Finding(
