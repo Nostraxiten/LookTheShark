@@ -480,14 +480,22 @@ def detect_portscan(frames):
 def detect_ipv6_ndp(frames):
     findings = []
     ra_by_mac = defaultdict(lambda: {"count": 0, "first": None,
-                                     "prefixes": set(), "srcs": set()})
+                                     "prefixes": set(), "srcs": set(),
+                                     "times": []})
+    host_prefixes = set()
+    sender_macs = set()
     na_claims = defaultdict(set)
     na_counts = Counter()
     ns_counts = Counter()
     for frame in frames:
+        if frame.ip6_src and ":" in frame.ip6_src:
+            host_prefixes.add(":".join(frame.ip6_src.split(":")[:4]))
+        if frame.eth_src:
+            sender_macs.add(frame.eth_src)
         if frame.icmp_type == 134:
             item = ra_by_mac[frame.eth_src or _src(frame)]
             item["count"] += 1
+            item["times"].append(frame.time)
             item["srcs"].add(_src(frame))
             if item["first"] is None:
                 item["first"] = frame.time
@@ -518,6 +526,38 @@ def detect_ipv6_ndp(frames):
             ns_counts[_src(frame)] += 1
     for mac, item in ra_by_mac.items():
         multiple = len(ra_by_mac) > 1
+        if not multiple and 3 <= item["count"] < 10:
+            times = sorted(item["times"])
+            intervals = [b - a for a, b in zip(times, times[1:])]
+            rapid = bool(intervals) and \
+                sorted(intervals)[len(intervals) // 2] < 60
+            unseen_prefix = any(
+                ":".join(prefix.split(":")[:4]) not in host_prefixes
+                for prefix in item["prefixes"])
+            signals = sum((rapid, unseen_prefix,
+                           len(sender_macs) <= 2))
+            if signals >= 2:
+                findings.append(_finding(
+                    f"Suspected rogue Router Advertisement from {mac}",
+                    f"{item['count']} ICMPv6 Router Advertisements "
+                    f"from {mac}, the only router sender in this "
+                    "capture, below the volume threshold. "
+                    "Corroboration: "
+                    + ", ".join(part for part, present in (
+                        ("rapid interval under 60 s", rapid),
+                        ("announced prefix used by no host in the "
+                         "capture", unseen_prefix),
+                        ("sender seen in almost no other traffic",
+                         len(sender_macs) <= 2)) if present)
+                    + ". A legitimate router also advertises at low "
+                      "volume, so this is suspected, not claimed. "
+                      "Check whether this MAC is a known gateway.",
+                    "medium", Confidence.LOW,
+                    f"{item['count']} RA from {mac}",
+                    "rogue_ra_suspected", item["first"] or 0,
+                    "Adversary-in-the-Middle | low-volume rogue IPv6 "
+                    "router advertisement | legitimate router, "
+                    "SLAAC test lab"))
         if item["count"] >= 10 or multiple:
             findings.append(_finding(
                 f"Possible rogue Router Advertisement from {mac}",
@@ -741,6 +781,38 @@ def detect_ntlm_kerberos(frames):
                 "kerberoasting", item["first"] or 0,
                 "Steal or Forge Kerberos Tickets | Kerberoasting "
                 "with RC4 service tickets | legacy RC4-only service"))
+        if 3 <= max(item["tgs_req_rc4"], item["tgs_rep_rc4"]) < 5:
+            findings.append(_finding(
+                f"Suspected Kerberoasting by {src}",
+                f"{src} is linked to {item['tgs_req_rc4']} RC4 "
+                f"TGS requests and {item['tgs_rep_rc4']} RC4 TGS "
+                "replies, below the confirmed threshold. A few "
+                "RC4 service tickets are already crackable "
+                "offline, and a careful roaster asks for few. "
+                "Legacy RC4-only services are the innocent "
+                "alternative, so this is suspected, not claimed.",
+                "medium", Confidence.LOW,
+                f"RC4 TGS req {item['tgs_req_rc4']}, rep "
+                f"{item['tgs_rep_rc4']}, from {src}",
+                "kerberoasting_suspected", item["first"] or 0,
+                "Steal or Forge Kerberos Tickets | low-volume "
+                "Kerberoasting with RC4 tickets | legacy "
+                "RC4-only service"))
+        if 6 <= item["as_req"] < 10 and len(item["names"]) >= 3:
+            findings.append(_finding(
+                f"Suspected Kerberos password spraying by {src}",
+                f"{src} sent {item['as_req']} Kerberos AS-REQ "
+                f"messages naming {len(item['names'])} distinct "
+                "accounts or services, below the confirmed "
+                "threshold. Slow spraying stays under volume "
+                "checks on purpose. A broken client retrying "
+                "logons is the alternative, so this is "
+                "suspected, not claimed.",
+                "medium", Confidence.LOW,
+                f"{item['as_req']} AS-REQ from {src}",
+                "kerberos_spray_suspected", item["first"] or 0,
+                "Password Spraying | low-volume Kerberos AS-REQ "
+                "across accounts | broken logon client"))
         if item["as_req"] >= 10:
             findings.append(_finding(
                 f"Possible Kerberos password spraying by {src}",
@@ -753,6 +825,23 @@ def detect_ntlm_kerberos(frames):
                 "brute_force", item["first"] or 0,
                 "Password Spraying | many Kerberos AS-REQ from one "
                 "source | broken logon client"))
+        if 3 <= item["as_rep_rc4"] < 5:
+            findings.append(_finding(
+                f"Suspected AS-REP roasting involving {src}",
+                f"{item['as_rep_rc4']} RC4 AS-REP messages "
+                f"involve {src}, below the confirmed threshold. "
+                "Accounts without pre-authentication return "
+                "crackable material to anyone who asks, and few "
+                "requests are enough. Old RC4-only domains are "
+                "the alternative, so this is suspected, not "
+                "claimed.",
+                "medium", Confidence.LOW,
+                f"RC4 AS-REP x{item['as_rep_rc4']} involving "
+                f"{src}",
+                "asrep_roasting_suspected", item["first"] or 0,
+                "Steal or Forge Kerberos Tickets | low-volume "
+                "AS-REP roasting without pre-authentication | "
+                "legacy RC4 domain"))
         if item["as_rep_rc4"] >= 5:
             findings.append(_finding(
                 f"Possible AS-REP roasting involving {src}",
@@ -776,17 +865,23 @@ def detect_lateral_smb(frames):
     findings = []
     per_pair = defaultdict(lambda: {"admin": 0, "svcctl": 0, "wmi": 0,
                                     "psexec": 0, "smb": 0,
+                                    "encrypted": 0, "replies": 0,
                                     "first": None})
     for frame in frames:
         payload = frame.payload or b""
         is_smb = b"\xfeSMB" in payload or b"\xffSMB" in payload
+        is_encrypted = b"\xfdSMB" in payload
         is_rpc = _SVCCTL_UUID in payload or _WMI_UUID in payload
-        if not is_smb and not is_rpc:
+        if not is_smb and not is_rpc and not is_encrypted:
             continue
         src, dst = _src(frame), _dst(frame)
         item = per_pair[(src, dst)]
         if is_smb:
             item["smb"] += 1
+        if is_encrypted and frame.tcp_dport == 445:
+            item["encrypted"] += 1
+        if is_encrypted and frame.tcp_sport == 445:
+            per_pair[(dst, src)]["replies"] += 1
         if item["first"] is None:
             item["first"] = frame.time
         lowered = payload.lower()
@@ -805,6 +900,28 @@ def detect_lateral_smb(frames):
         if "psexec" in wide or "psexesvc" in wide:
             item["psexec"] += 1
     for (src, dst), item in per_pair.items():
+        if item["encrypted"] >= 30 and item["replies"] >= 10 \
+                and not (item["svcctl"] or item["wmi"]
+                         or item["psexec"] or item["admin"]):
+            findings.append(_finding(
+                f"Suspected encrypted SMB lateral movement: "
+                f"{src} -> {dst}",
+                f"{src} sent {item['encrypted']} SMB3 encrypted "
+                f"messages to {dst}:445 with {item['replies']} "
+                "encrypted replies and no plaintext share, svcctl "
+                "or WMI markers to inspect. Encrypted SMB hides "
+                "exactly the admin-share and service-control "
+                "evidence lateral movement normally leaves, so "
+                "the shape is all that remains. Encrypted file "
+                "sharing, backup and software deployment produce "
+                "the same shape; PsExec is not claimed.",
+                "medium", Confidence.LOW,
+                f"SMB3 encrypted x{item['encrypted']} {src} -> "
+                f"{dst}, replies x{item['replies']}",
+                "lateral_smb_suspected", item["first"] or 0,
+                "Remote Services | encrypted SMB hiding admin "
+                "shares and service control | encrypted file "
+                "sharing, backup, deployment"))
         strong = item["svcctl"] + item["wmi"] + item["psexec"]
         if (item["admin"] >= 1 or item["smb"] >= 1) and strong >= 1 \
                 or item["psexec"] >= 1:
@@ -836,7 +953,9 @@ def detect_lateral_smb(frames):
 def detect_stp(frames):
     findings = []
     bpdu = defaultdict(lambda: {"count": 0, "roots": set(),
-                                "tcn": 0, "first": None})
+                                "tcn": 0, "first": None,
+                                "root_priority": None,
+                                "claims_root": False})
     for frame in frames:
         if frame.wifi_type >= 0:
             continue
@@ -855,14 +974,39 @@ def detect_stp(frames):
         if len(body) >= 35:
             root = body[5:13]
             item["roots"].add(root.hex())
+            item["root_priority"] = struct.unpack_from(">H", root)[0]
+            root_mac = ":".join(f"{byte:02x}" for byte in root[2:8])
+            if root_mac == frame.eth_src:
+                item["claims_root"] = True
             if body[4] == 0x80:
                 item["tcn"] += 1
     roots = set()
     for item in bpdu.values():
         roots.update(item["roots"])
     for mac, item in bpdu.items():
-        if item["count"] >= 20 and (len(roots) > 1 or item["tcn"] >= 5
-                                    or item["count"] >= 100):
+        strong = item["count"] >= 20 and (len(roots) > 1 or
+                                          item["tcn"] >= 5 or
+                                          item["count"] >= 100)
+        if not strong and item["count"] >= 20 and item["claims_root"] \
+                and item["root_priority"] is not None \
+                and item["root_priority"] < 32768:
+            findings.append(_finding(
+                f"Suspected STP root claim from {mac}",
+                f"{item['count']} STP BPDUs from {mac} claim root "
+                f"bridge with priority {item['root_priority']}, "
+                "below the default 32768, with a single root and "
+                "no topology-change flood. That is the quiet way "
+                "to win root election. A real root switch "
+                "configured with a low priority looks identical, "
+                "so this is suspected, not claimed. Check whether "
+                "this MAC is a known switch.",
+                "medium", Confidence.LOW,
+                f"{item['count']} BPDU from {mac}, root priority "
+                f"{item['root_priority']}",
+                "stp_suspected", item["first"] or 0,
+                "Network Denial of Service | quiet STP root claim "
+                "with low priority | legitimate root switch"))
+        if strong:
             findings.append(_finding(
                 f"Possible STP attack from {mac}",
                 f"{item['count']} STP BPDUs came from {mac}, with "
@@ -1090,6 +1234,27 @@ def detect_wifi(frames):
             if item["first"] is None:
                 item["first"] = frame.time
     for mac, item in deauth.items():
+        if 8 <= item["count"] < 20 and len(item["targets"]) == 1 \
+                and "ff:ff:ff:ff:ff:ff" not in item["targets"]:
+            target = next(iter(item["targets"]))
+            findings.append(_finding(
+                f"Suspected targeted Wi-Fi deauthentication "
+                f"from {mac}",
+                f"{item['count']} deauthentication or "
+                f"disassociation frames from {mac} all target one "
+                f"client, {target}, below the flood threshold. "
+                "Aimed deauth kicks one victim off to force a "
+                "handshake or an evil twin join without flooding "
+                "the channel. Band steering and a sticky client "
+                "being moved are the legitimate alternatives, so "
+                "this is suspected, not claimed.",
+                "medium", Confidence.LOW,
+                f"{item['count']} deauth frames from {mac} to "
+                f"{target}",
+                "wifi_deauth_suspected", item["first"] or 0,
+                "Network Denial of Service | targeted Wi-Fi "
+                "deauthentication of one client | band steering, "
+                "sticky client roaming"))
         if item["count"] >= 20:
             broadcast = "ff:ff:ff:ff:ff:ff" in item["targets"]
             findings.append(_finding(
@@ -1171,6 +1336,45 @@ def detect_exfiltration_adaptive(frames):
             item["first"] = frame.time
     pair_totals = {key: sum(item["bytes"].values())
                    for key, item in pairs.items()}
+    by_source = defaultdict(lambda: {"destinations": {},
+                                     "received": 0, "first": None})
+    for (first_ip, second_ip), item in pairs.items():
+        for src, dst in ((first_ip, second_ip),
+                         (second_ip, first_ip)):
+            sent = item["bytes"].get((src, dst), 0)
+            if sent >= 512 * 1024 and not _is_private(dst):
+                entry = by_source[src]
+                entry["destinations"][dst] = sent
+                entry["received"] += item["bytes"].get((dst, src), 0)
+                if entry["first"] is None:
+                    entry["first"] = item["first"]
+    for src, entry in by_source.items():
+        destinations = entry["destinations"]
+        total = sum(destinations.values())
+        ratio = total / max(1, entry["received"])
+        if len(destinations) >= 5 and total >= 10 * 1024 * 1024 \
+                and ratio >= 5:
+            findings.append(_finding(
+                f"Suspected fan-out data exfiltration from {src}",
+                f"{src} sent {total} payload bytes spread across "
+                f"{len(destinations)} external destinations, each "
+                "below the per-pair threshold, and received "
+                f"{entry['received']} back, a {ratio:.0f}:1 ratio. "
+                "Splitting one transfer across many destinations "
+                "evades per-pair volume checks. Backups to "
+                "several endpoints, peer-to-peer seeding and "
+                "media publishing are the legitimate "
+                "alternatives, so this is suspected, not "
+                "confirmed exfiltration.",
+                "medium", Confidence.LOW,
+                f"{total} bytes from {src} to "
+                f"{len(destinations)} destinations, "
+                f"{entry['received']} back",
+                "exfiltration_fanout", entry["first"] or 0,
+                "Exfiltration Over Alternative Protocol | bulk "
+                "transfer split across many destinations | "
+                "multi-endpoint backup, peer-to-peer seeding"))
+    
     for (first_ip, second_ip), item in pairs.items():
         others = sorted(total for key, total in pair_totals.items()
                         if key != (first_ip, second_ip))

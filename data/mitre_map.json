@@ -352,5 +352,53 @@
     "name": "LLMNR/NBT-NS Poisoning and SMB Relay",
     "tactic": "Credential Access, Collection",
     "description": "Low-volume local name answers with at least two corroborating poisoning signals."
+  },
+  "stp_suspected": {
+    "id": "T1599",
+    "name": "Network Boundary Bridging",
+    "tactic": "Defense Evasion",
+    "description": "Adversaries may bridge network boundaries by compromising perimeter network devices."
+  },
+  "rogue_ra_suspected": {
+    "id": "T1557",
+    "name": "Adversary-in-the-Middle",
+    "tactic": "Credential Access, Collection",
+    "description": "Adversary-in-the-Middle observed in capture traffic."
+  },
+  "lateral_smb_suspected": {
+    "id": "T1021.002",
+    "name": "Remote Services: SMB/Windows Admin Shares",
+    "tactic": "Lateral Movement",
+    "description": "Adversaries may use SMB to interact with a remote network share or to move laterally."
+  },
+  "wifi_deauth_suspected": {
+    "id": "T1498",
+    "name": "Network Denial of Service",
+    "tactic": "Impact",
+    "description": "Network Denial of Service observed in capture traffic."
+  },
+  "exfiltration_fanout": {
+    "id": "T1048",
+    "name": "Exfiltration Over Alternative Protocol",
+    "tactic": "Exfiltration",
+    "description": "Adversaries may steal data by exfiltrating it over a different protocol than that of the existing command and control channel."
+  },
+  "kerberoasting_suspected": {
+    "id": "T1558.003",
+    "name": "Kerberoasting",
+    "tactic": "Credential Access",
+    "description": "Kerberoasting observed in capture traffic."
+  },
+  "asrep_roasting_suspected": {
+    "id": "T1558.004",
+    "name": "AS-REP Roasting",
+    "tactic": "Credential Access",
+    "description": "AS-REP Roasting observed in capture traffic."
+  },
+  "kerberos_spray_suspected": {
+    "id": "T1110",
+    "name": "Brute Force",
+    "tactic": "Credential Access",
+    "description": "Brute Force observed in capture traffic."
   }
 }
