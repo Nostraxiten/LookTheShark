@@ -49,6 +49,8 @@ class Frame:
         "bt_pairing_io", "bt_pin_length", "bt_link_key_type",
         "bt_adv_type", "bt_rssi", "bt_channel",
         "link_protocol", "link_detail",
+        "wifi_type", "wifi_subtype", "wifi_ssid", "wifi_bssid",
+        "wifi_channel", "wifi_reason", "wifi_security", "wifi_eapol",
     )
 
     def __init__(self):
@@ -111,6 +113,14 @@ class Frame:
         self.bt_channel = -1
         self.link_protocol = ""
         self.link_detail = ""
+        self.wifi_type = -1
+        self.wifi_subtype = -1
+        self.wifi_ssid = ""
+        self.wifi_bssid = ""
+        self.wifi_channel = -1
+        self.wifi_reason = -1
+        self.wifi_security = ""
+        self.wifi_eapol = -1
 
 
 def _mac(raw):
@@ -484,6 +494,147 @@ def _parse_mpacket(raw, when):
     return inner
 
 
+
+def _parse_dot11(frame, raw):
+    frame.link_protocol = "IEEE 802.11"
+    if len(raw) < 10:
+        frame.link_detail = "802.11 truncated"
+        frame.payload = raw[:8192]
+        frame.payload_len = len(raw)
+        return
+    fc = struct.unpack_from("<H", raw, 0)[0]
+    frame.wifi_type = (fc >> 2) & 0x3
+    frame.wifi_subtype = (fc >> 4) & 0xF
+    to_ds = bool(fc & 0x0100)
+    from_ds = bool(fc & 0x0200)
+    protected = bool(fc & 0x4000)
+    addr1 = _mac(raw[4:10]) if len(raw) >= 10 else ""
+    addr2 = _mac(raw[10:16]) if len(raw) >= 16 else ""
+    addr3 = _mac(raw[16:22]) if len(raw) >= 22 else ""
+    frame.eth_dst = addr1
+    frame.eth_src = addr2
+    frame.wifi_bssid = addr3 if not from_ds else addr2
+    names = {(0, 8): "beacon", (0, 5): "probe response",
+             (0, 4): "probe request", (0, 12): "deauthentication",
+             (0, 10): "disassociation", (0, 11): "authentication",
+             (0, 0): "association request", (0, 1): "association response",
+             (2, 0): "data", (2, 8): "QoS data"}
+    frame.link_detail = names.get(
+        (frame.wifi_type, frame.wifi_subtype),
+        f"type {frame.wifi_type} subtype {frame.wifi_subtype}")
+    header = 24
+    if to_ds and from_ds:
+        header = 30
+    if frame.wifi_type == 2 and frame.wifi_subtype & 0x8:
+        header += 2
+    if fc & 0x8000:
+        header += 4
+    body = raw[header:] if len(raw) > header else b""
+    if frame.wifi_type == 0 and frame.wifi_subtype in (8, 5):
+        fixed = 12
+        tags = body[fixed:] if len(body) > fixed else b""
+        if len(body) >= 10:
+            capability = struct.unpack_from("<H", body, 10)[0]
+            frame.wifi_security = "WEP/privacy" if capability & 0x10 \
+                else "open"
+        offset = 0
+        while offset + 2 <= len(tags):
+            tag, size = tags[offset], tags[offset + 1]
+            value = tags[offset + 2:offset + 2 + size]
+            if tag == 0:
+                frame.wifi_ssid = value.decode("utf-8", "replace")
+            elif tag == 3 and value:
+                frame.wifi_channel = value[0]
+            elif tag == 48:
+                frame.wifi_security = "WPA2/WPA3 RSN"
+            elif tag == 221 and value[:4] == bytes(
+                    [0x00, 0x50, 0xF2, 0x01]):
+                frame.wifi_security = "WPA"
+            offset += 2 + size
+    elif frame.wifi_type == 0 and frame.wifi_subtype in (12, 10):
+        if len(body) >= 2:
+            frame.wifi_reason = struct.unpack_from("<H", body, 0)[0]
+    elif frame.wifi_type == 2:
+        if body[:8] == bytes([0xAA, 0xAA, 0x03, 0, 0, 0, 0x88, 0x8E]):
+            eapol = body[8:]
+            if len(eapol) >= 4 and eapol[1] == 3:
+                frame.wifi_eapol = 1
+                frame.link_detail = "EAPOL key"
+                if len(eapol) >= 7:
+                    key_info = struct.unpack_from(">H", eapol, 5)[0]
+                    ack = bool(key_info & 0x0080)
+                    mic = bool(key_info & 0x0100)
+                    secure = bool(key_info & 0x0200)
+                    install = bool(key_info & 0x0040)
+                    if ack and not mic:
+                        frame.wifi_eapol = 1
+                    elif mic and not secure and not ack:
+                        frame.wifi_eapol = 2
+                    elif ack and mic and install:
+                        frame.wifi_eapol = 3
+                    elif mic and secure:
+                        frame.wifi_eapol = 4
+        elif body[:6] == bytes([0xAA, 0xAA, 0x03, 0, 0, 0]) and \
+                not protected and len(body) > 8:
+            eth_type = struct.unpack_from(">H", body, 6)[0]
+            frame.eth_type = eth_type
+            if eth_type in (0x0800, 0x86DD):
+                _parse_ip(frame, body[8:])
+                return
+    frame.payload = body[:8192]
+    frame.payload_len = len(body)
+
+
+def _parse_ppp(frame, raw, hdlc=False):
+    frame.link_protocol = "PPP HDLC" if hdlc else "PPP"
+    data = raw
+    if data[:2] == b"\xff\x03":
+        data = data[2:]
+    if len(data) < 2:
+        frame.payload = raw[:8192]
+        frame.payload_len = len(raw)
+        return
+    protocol = struct.unpack_from(">H", data, 0)[0]
+    if protocol & 0x0100:
+        protocol = data[0]
+        data = data[1:]
+    else:
+        data = data[2:]
+    frame.link_detail = f"PPP protocol 0x{protocol:04x}"
+    if protocol in (0x0021, 0x0057):
+        frame.eth_type = 0x0800 if protocol == 0x0021 else 0x86DD
+        _parse_ip(frame, data)
+    else:
+        frame.payload = data[:8192]
+        frame.payload_len = len(data)
+
+
+def _parse_nflog(frame, raw):
+    frame.link_protocol = "Linux NFLOG"
+    offset = 20
+    while offset + 4 <= len(raw):
+        attr_len, attr_type = struct.unpack_from("<HH", raw, offset)
+        if attr_len < 4 or offset + attr_len > len(raw) + 4:
+            break
+        value = raw[offset + 4:offset + attr_len]
+        if attr_type == 9 and value and value[0] >> 4 in (4, 6):
+            frame.eth_type = 0x0800 if value[0] >> 4 == 4 else 0x86DD
+            _parse_ip(frame, value)
+            return
+        offset += (attr_len + 3) & ~3
+    frame.payload = raw[:8192]
+    frame.payload_len = len(raw)
+
+
+def _parse_802154(frame, raw):
+    frame.link_protocol = "IEEE 802.15.4"
+    if len(raw) >= 3:
+        fcf = struct.unpack_from("<H", raw, 0)[0]
+        frame.link_detail = f"frame type {fcf & 0x7}, seq {raw[2]}"
+    frame.payload = raw[:8192]
+    frame.payload_len = len(raw)
+
+
 def parse_frame(raw, linktype, when, direction=""):
     if linktype == 274:
         return _parse_mpacket(raw, when)
@@ -538,6 +689,35 @@ def parse_frame(raw, linktype, when, direction=""):
             return frame
         frame.eth_type = 0x0800 if len(raw) > 4 and raw[4] >> 4 == 4 else 0x86DD
         _parse_ip(frame, raw[4:])
+    elif linktype == 105:
+        _parse_dot11(frame, raw)
+    elif linktype == 127:
+        if len(raw) >= 4:
+            header_len = struct.unpack_from("<H", raw, 2)[0]
+            frame.link_protocol = "IEEE 802.11 radiotap"
+            if 0 < header_len <= len(raw):
+                _parse_dot11(frame, raw[header_len:])
+                frame.link_protocol = "IEEE 802.11 radiotap"
+            else:
+                frame.link_detail = "radiotap header truncated"
+                frame.payload = raw[:8192]
+                frame.payload_len = len(raw)
+    elif linktype == 9:
+        _parse_ppp(frame, raw)
+    elif linktype == 50:
+        _parse_ppp(frame, raw, hdlc=True)
+    elif linktype in (228, 229):
+        frame.eth_type = 0x0800 if linktype == 228 else 0x86DD
+        _parse_ip(frame, raw)
+    elif linktype == 239:
+        _parse_nflog(frame, raw)
+    elif linktype == 220:
+        frame.link_protocol = "USB Linux mmapped"
+        frame.payload = raw[64:8256] if len(raw) > 64 else b""
+        frame.payload_len = max(0, len(raw) - 64)
+        frame.link_detail = "usbmon header 64 bytes"
+    elif linktype == 195:
+        _parse_802154(frame, raw)
     elif linktype in (187, 201, 251, 254, 256):
         from modules.bluetooth import parse_bluetooth
         _apply_bluetooth(frame, parse_bluetooth(raw, linktype, direction))

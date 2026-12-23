@@ -6,3 +6,5 @@ __pycache__/
 corpus/
 reports/
 report_capture*.md
+
+looktheshark_extracted/

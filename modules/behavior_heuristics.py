@@ -35,8 +35,8 @@ def detect_portscan(packets, window_seconds: float = 2.0, port_threshold: int = 
     scans = defaultdict(lambda: {"ports": set(), "first": None, "last": None, "targets": set()})
     
     for pkt in packets:
-        src = safe_get_attr(pkt, "ip", "src")
-        dst = safe_get_attr(pkt, "ip", "dst")
+        src = safe_get_attr(pkt, "ip", "src") or safe_get_attr(pkt, "ipv6", "src")
+        dst = safe_get_attr(pkt, "ip", "dst") or safe_get_attr(pkt, "ipv6", "dst")
         if not src or not dst:
             continue
             
@@ -186,9 +186,9 @@ def detect_exfiltration(packets, bytes_threshold: int = 10 * 1024 * 1024) -> Lis
     flows = defaultdict(int)
     
     for pkt in packets:
-        src = safe_get_attr(pkt, "ip", "src")
-        dst = safe_get_attr(pkt, "ip", "dst")
-        length = safe_int(safe_get_attr(pkt, "ip", "len"))
+        src = safe_get_attr(pkt, "ip", "src") or safe_get_attr(pkt, "ipv6", "src")
+        dst = safe_get_attr(pkt, "ip", "dst") or safe_get_attr(pkt, "ipv6", "dst")
+        length = safe_int(safe_get_attr(pkt, "ip", "len")) or safe_int(safe_get_attr(pkt, "ipv6", "plen"))
         if src and dst:
             flows[(src, dst)] += length
             
@@ -232,7 +232,7 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
     
     heuristic_packets = []
     for pkt in packets:
-        src = safe_get_attr(pkt, "ip", "src")
+        src = safe_get_attr(pkt, "ip", "src") or safe_get_attr(pkt, "ipv6", "src")
         if src not in whitelist:
             heuristic_packets.append(pkt)
 

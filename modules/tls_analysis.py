@@ -171,3 +171,462 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
 
     console.print(module_footer())
     return findings
+
+
+import hashlib as _hashlib
+import re as _re
+import struct as _struct
+from collections import defaultdict as _defaultdict
+from datetime import datetime as _datetime, timezone as _timezone
+
+_GREASE = {0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A, 0x4A4A, 0x5A5A, 0x6A6A,
+           0x7A7A, 0x8A8A, 0x9A9A, 0xAAAA, 0xBABA, 0xCACA, 0xDADA,
+           0xEAEA, 0xFAFA}
+
+
+def _u16(data, offset):
+    return _struct.unpack_from(">H", data, offset)[0]
+
+
+def _parse_client_hello(body):
+    if len(body) < 34:
+        return None
+    version = _u16(body, 0)
+    offset = 34
+    if offset >= len(body):
+        return None
+    offset += 1 + body[offset]
+    if offset + 2 > len(body):
+        return None
+    cipher_len = _u16(body, offset)
+    offset += 2
+    ciphers = []
+    for pos in range(offset, min(offset + cipher_len, len(body) - 1), 2):
+        value = _u16(body, pos)
+        if value not in _GREASE:
+            ciphers.append(value)
+    offset += cipher_len
+    if offset >= len(body):
+        return None
+    offset += 1 + body[offset]
+    extensions = []
+    groups = []
+    point_formats = []
+    sni = ""
+    alpn = []
+    sigalgs = []
+    supported_versions = []
+    if offset + 2 <= len(body):
+        ext_total = _u16(body, offset)
+        offset += 2
+        end = min(offset + ext_total, len(body))
+        while offset + 4 <= end:
+            ext_type = _u16(body, offset)
+            ext_len = _u16(body, offset + 2)
+            ext_body = body[offset + 4:offset + 4 + ext_len]
+            if ext_type not in _GREASE:
+                extensions.append(ext_type)
+            if ext_type == 0 and len(ext_body) >= 5:
+                name_len = _u16(ext_body, 3)
+                sni = ext_body[5:5 + name_len].decode("latin-1")
+            elif ext_type == 10 and len(ext_body) >= 2:
+                list_len = _u16(ext_body, 0)
+                for pos in range(2, min(2 + list_len,
+                                        len(ext_body) - 1), 2):
+                    value = _u16(ext_body, pos)
+                    if value not in _GREASE:
+                        groups.append(value)
+            elif ext_type == 11 and ext_body:
+                point_formats = list(ext_body[1:1 + ext_body[0]])
+            elif ext_type == 16 and len(ext_body) >= 2:
+                pos = 2
+                while pos < len(ext_body):
+                    size = ext_body[pos]
+                    alpn.append(ext_body[pos + 1:pos + 1 + size]
+                                .decode("latin-1"))
+                    pos += 1 + size
+            elif ext_type == 13 and len(ext_body) >= 2:
+                list_len = _u16(ext_body, 0)
+                for pos in range(2, min(2 + list_len,
+                                        len(ext_body) - 1), 2):
+                    sigalgs.append(_u16(ext_body, pos))
+            elif ext_type == 43 and ext_body:
+                for pos in range(1, len(ext_body) - 1, 2):
+                    value = _u16(ext_body, pos)
+                    if value not in _GREASE:
+                        supported_versions.append(value)
+            offset += 4 + ext_len
+    ja3_string = ",".join([
+        str(version),
+        "-".join(str(c) for c in ciphers),
+        "-".join(str(e) for e in extensions),
+        "-".join(str(g) for g in groups),
+        "-".join(str(p) for p in point_formats)])
+    ja3 = _hashlib.md5(ja3_string.encode()).hexdigest()
+    tls_version = "13" if 0x0304 in supported_versions else \
+        "12" if version == 0x0303 else "11" if version == 0x0302 else \
+        "10" if version == 0x0301 else "s3" if version == 0x0300 \
+        else "00"
+    alpn_code = "00"
+    if alpn and alpn[0]:
+        first = alpn[0]
+        alpn_code = first[0] + first[-1] if len(first) > 1 else \
+            first + first
+    ja4_a = (f"t{tls_version}{'d' if sni else 'i'}"
+             f"{min(len(ciphers), 99):02d}"
+             f"{min(len(extensions), 99):02d}{alpn_code}")
+    cipher_hash = _hashlib.sha256(
+        ",".join(f"{c:04x}" for c in sorted(ciphers)).encode()
+    ).hexdigest()[:12]
+    ext_for_hash = sorted(e for e in extensions if e not in (0, 16))
+    ext_string = ",".join(f"{e:04x}" for e in ext_for_hash)
+    if sigalgs:
+        ext_string += "_" + ",".join(f"{s:04x}" for s in sigalgs)
+    ext_hash = _hashlib.sha256(ext_string.encode()).hexdigest()[:12]
+    ja4 = f"{ja4_a}_{cipher_hash}_{ext_hash}"
+    return {"version": version, "ciphers": ciphers,
+            "extensions": extensions, "sni": sni, "alpn": alpn,
+            "ja3": ja3, "ja3_string": ja3_string, "ja4": ja4}
+
+
+def _parse_server_hello(body):
+    if len(body) < 38:
+        return None
+    version = _u16(body, 0)
+    offset = 34
+    if offset >= len(body):
+        return None
+    offset += 1 + body[offset]
+    if offset + 3 > len(body):
+        return None
+    cipher = _u16(body, offset)
+    offset += 3
+    extensions = []
+    supported = None
+    if offset + 2 <= len(body):
+        ext_total = _u16(body, offset)
+        offset += 2
+        end = min(offset + ext_total, len(body))
+        while offset + 4 <= end:
+            ext_type = _u16(body, offset)
+            ext_len = _u16(body, offset + 2)
+            if ext_type not in _GREASE:
+                extensions.append(ext_type)
+            if ext_type == 43 and ext_len >= 2:
+                supported = _u16(body, offset + 4)
+            offset += 4 + ext_len
+    ja3s_string = ",".join([str(version), str(cipher),
+                            "-".join(str(e) for e in extensions)])
+    return {"version": supported or version, "cipher": cipher,
+            "extensions": extensions,
+            "ja3s": _hashlib.md5(ja3s_string.encode()).hexdigest(),
+            "ja3s_string": ja3s_string}
+
+
+def _der_read(data, offset):
+    if offset + 2 > len(data):
+        return None
+    tag = data[offset]
+    length = data[offset + 1]
+    header = 2
+    if length & 0x80:
+        count = length & 0x7F
+        if count == 0 or count > 4 or offset + 2 + count > len(data):
+            return None
+        length = int.from_bytes(data[offset + 2:offset + 2 + count],
+                                "big")
+        header = 2 + count
+    start = offset + header
+    end = start + length
+    if end > len(data):
+        return None
+    return tag, start, end
+
+
+def _der_children(data, start, end):
+    children = []
+    offset = start
+    while offset < end:
+        item = _der_read(data, offset)
+        if item is None:
+            break
+        children.append((item[0], item[1], item[2], offset))
+        offset = item[2]
+    return children
+
+
+def _parse_name(data, start, end):
+    cn = ""
+    for tag, body_start, body_end, _ in _der_children(data, start, end):
+        for _tag2, set_start, set_end, _off in _der_children(
+                data, body_start, body_end):
+            parts = _der_children(data, set_start, set_end)
+            if len(parts) >= 2:
+                oid = data[parts[0][1]:parts[0][2]]
+                if oid == bytes([0x55, 0x04, 0x03]):
+                    cn = data[parts[1][1]:parts[1][2]].decode(
+                        "utf-8", "replace")
+    return cn
+
+
+def _parse_time_value(raw):
+    text = raw.decode("latin-1").strip()
+    try:
+        if len(text) >= 13 and text[12] in "Z+-":
+            year = int(text[0:2])
+            year += 2000 if year < 50 else 1900
+            return _datetime(year, int(text[2:4]), int(text[4:6]),
+                             int(text[6:8]), int(text[8:10]),
+                             int(text[10:12]),
+                             tzinfo=_timezone.utc).timestamp()
+        return _datetime(int(text[0:4]), int(text[4:6]),
+                         int(text[6:8]), int(text[8:10]),
+                         int(text[10:12]), int(text[12:14]),
+                         tzinfo=_timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def parse_certificate(der):
+    result = {"cn": "", "issuer_cn": "", "not_before": None,
+              "not_after": None, "sans": []}
+    outer = _der_read(der, 0)
+    if outer is None:
+        return result
+    children = _der_children(der, outer[1], outer[2])
+    if not children:
+        return result
+    tbs = children[0]
+    fields = _der_children(der, tbs[1], tbs[2])
+    index = 0
+    if fields and fields[0][0] == 0xA0:
+        index = 1
+    if len(fields) < index + 6:
+        return result
+    issuer = fields[index + 2]
+    validity = fields[index + 3]
+    subject = fields[index + 4]
+    result["issuer_cn"] = _parse_name(der, issuer[1], issuer[2])
+    result["cn"] = _parse_name(der, subject[1], subject[2])
+    times = _der_children(der, validity[1], validity[2])
+    if len(times) >= 2:
+        result["not_before"] = _parse_time_value(
+            der[times[0][1]:times[0][2]])
+        result["not_after"] = _parse_time_value(
+            der[times[1][1]:times[1][2]])
+    for tag, start, end, _off in fields:
+        if tag != 0xA3:
+            continue
+        for _t, ext_start, ext_end, _o in _der_children(der, start, end):
+            for _t2, item_start, item_end, _o2 in _der_children(
+                    der, ext_start, ext_end):
+                parts = _der_children(der, item_start, item_end)
+                if len(parts) >= 2 and \
+                        der[parts[0][1]:parts[0][2]] == \
+                        bytes([0x55, 0x1D, 0x11]):
+                    value = der[parts[-1][1]:parts[-1][2]]
+                    seq = _der_read(value, 0)
+                    if seq:
+                        for name_tag, ns, ne, _no in _der_children(
+                                value, seq[1], seq[2]):
+                            if name_tag == 0x82:
+                                result["sans"].append(
+                                    value[ns:ne].decode("latin-1"))
+    return result
+
+
+def _tls_records(stream):
+    offset = 0
+    while offset + 5 <= len(stream):
+        record_type = stream[offset]
+        version = _u16(stream, offset + 1)
+        length = _u16(stream, offset + 3)
+        if record_type not in (20, 21, 22, 23) or \
+                not 0x0300 <= version <= 0x0304 or length > 18432:
+            offset += 1
+            continue
+        body = stream[offset + 5:offset + 5 + length]
+        if len(body) < length:
+            break
+        yield record_type, body
+        offset += 5 + length
+
+
+def _handshakes(stream):
+    pending = b""
+    for record_type, body in _tls_records(stream):
+        if record_type != 22:
+            continue
+        pending += body
+        while len(pending) >= 4:
+            msg_type = pending[0]
+            length = int.from_bytes(pending[1:4], "big")
+            if len(pending) < 4 + length:
+                break
+            yield msg_type, pending[4:4 + length]
+            pending = pending[4 + length:]
+
+
+def analyze_frames_tls(frames):
+    _load_ja3_db()
+    streams = _defaultdict(list)
+    for frame in frames:
+        src = frame.ip_src or frame.ip6_src
+        dst = frame.ip_dst or frame.ip6_dst
+        if not src or not dst or frame.tcp_sport < 0 or not frame.payload:
+            continue
+        if frame.payload[0] not in (20, 21, 22, 23):
+            continue
+        streams[(src, frame.tcp_sport, dst, frame.tcp_dport)].append(
+            (frame.time, frame.tcp_seq, frame.payload))
+    clients = []
+    servers = []
+    certificates = []
+    for (src, sport, dst, dport), chunks in streams.items():
+        chunks.sort(key=lambda chunk: chunk[1])
+        stream = b""
+        next_seq = None
+        for _when, seq, payload in chunks:
+            if next_seq is None:
+                stream += payload
+                next_seq = seq + len(payload)
+            elif seq >= next_seq:
+                stream += payload
+                next_seq = seq + len(payload)
+            elif seq + len(payload) > next_seq:
+                stream += payload[next_seq - seq:]
+                next_seq = seq + len(payload)
+        when = chunks[0][0]
+        for msg_type, body in _handshakes(stream):
+            if msg_type == 1:
+                parsed = _parse_client_hello(body)
+                if parsed:
+                    parsed.update({"src": src, "dst": dst,
+                                   "port": dport, "when": when})
+                    clients.append(parsed)
+            elif msg_type == 2:
+                parsed = _parse_server_hello(body)
+                if parsed:
+                    parsed.update({"src": src, "dst": dst,
+                                   "port": sport, "when": when})
+                    servers.append(parsed)
+            elif msg_type == 11:
+                offset = 0
+                if len(body) > 4 and not (
+                        int.from_bytes(body[0:3], "big") == len(body) - 3):
+                    offset = 1 + body[0]
+                if offset + 3 <= len(body):
+                    total = int.from_bytes(body[offset:offset + 3],
+                                           "big")
+                    pos = offset + 3
+                    end = min(pos + total, len(body))
+                    while pos + 3 <= end:
+                        size = int.from_bytes(body[pos:pos + 3], "big")
+                        der = body[pos + 3:pos + 3 + size]
+                        if len(der) == size and size > 0:
+                            cert = parse_certificate(der)
+                            cert.update({"src": src, "dst": dst,
+                                         "port": sport, "when": when})
+                            certificates.append(cert)
+                            break
+                            if offset == 1:
+                                pos += 3 + size + 2
+                                continue
+                        pos += 3 + size
+    return {"clients": clients, "servers": servers,
+            "certificates": certificates}
+
+
+def tls_findings(frames):
+    data = analyze_frames_tls(frames)
+    findings = []
+    sni_by_server = _defaultdict(set)
+    seen_obsolete = set()
+    for client in data["clients"]:
+        if client["sni"]:
+            sni_by_server[(client["dst"], client["port"])].add(
+                client["sni"])
+        match = _JA3_DB.get(client["ja3"], {})
+        risk = match.get("risk", "none")
+        if risk in ("high", "medium"):
+            findings.append(Finding(
+                title=f"Suspicious JA3 fingerprint: "
+                      f"{match.get('client', 'Unknown')}",
+                description=(
+                    f"Native JA3 {client['ja3']} and JA4 {client['ja4']} "
+                    f"from {client['src']} to {client['dst']}:"
+                    f"{client['port']} match known tooling "
+                    f"({match.get('client', 'Unknown')}). Fingerprints "
+                    "identify the TLS stack, not intent; custom "
+                    "automation can share them."),
+                severity="high" if risk == "high" else "medium",
+                confidence=Confidence.MEDIUM, module=MODULE_ID,
+                evidence=f"{client['src']} -> {client['dst']}:"
+                         f"{client['port']} JA3 {client['ja3']} "
+                         f"JA4 {client['ja4']}",
+                pattern="unusual_ja3",
+                interpretation=(
+                    "Non-Standard TLS Client Fingerprint | JA3/JA4 "
+                    "matching known C2 or pentest tooling | custom "
+                    "automation, scrapers")))
+    cert_names_by_server = _defaultdict(set)
+    for cert in data["certificates"]:
+        if cert["cn"]:
+            cert_names_by_server[(cert["src"], cert["port"])].add(
+                cert["cn"])
+    seen_certs = set()
+    for cert in data["certificates"]:
+        issues = []
+        if cert["cn"] and cert["cn"] == cert["issuer_cn"]:
+            issues.append("self-signed")
+        if cert["when"] > 946684800:
+            if cert["not_after"] and cert["when"] > cert["not_after"]:
+                issues.append("expired at capture time")
+            if cert["not_before"] and cert["when"] < cert["not_before"]:
+                issues.append("not yet valid at capture time")
+        snis = sni_by_server.get((cert["src"], cert["port"]), set())
+        names = [name.lower() for name in cert["sans"]
+                 if all(32 <= ord(ch) < 127 for ch in name)] or \
+            ([cert["cn"].lower()] if cert["cn"] else [])
+        if len(names) < 20 and len(snis) == 1 and \
+                len(cert_names_by_server.get(
+                (cert["src"], cert["port"]), set())) == 1 and \
+                names and not any(
+                sni.lower() == name or
+                (name.startswith("*.") and
+                 sni.lower().endswith(name[1:]) and
+                 sni.lower().count(".") == name.count("."))
+                for sni in snis for name in names):
+            issues.append(
+                f"name mismatch with SNI {sorted(snis)[0]}")
+        if len(issues) == 1 and "mismatch" in issues[0]:
+            issues = []
+        cert_key = (cert["src"], cert["cn"], tuple(issues))
+        if cert_key in seen_certs:
+            continue
+        seen_certs.add(cert_key)
+        if issues:
+            findings.append(Finding(
+                title=f"TLS certificate problem from {cert['src']}: "
+                      f"{', '.join(issues)}",
+                description=(
+                    f"Certificate for {cert['cn'] or 'unknown CN'} "
+                    f"(issuer {cert['issuer_cn'] or 'unknown'}, SAN "
+                    f"{', '.join(cert['sans']) or 'none'}) presented "
+                    f"by {cert['src']}:{cert['port']} is "
+                    f"{', '.join(issues)}. Malware C2 and intercepting "
+                    "proxies often present such certificates; internal "
+                    "services with private PKI are the legitimate "
+                    "alternative."),
+                severity="high" if "expired at capture time" in issues
+                or any("mismatch" in issue for issue in issues)
+                else "medium",
+                confidence=Confidence.MEDIUM, module=MODULE_ID,
+                evidence=f"{cert['src']}:{cert['port']} CN "
+                         f"{cert['cn']} issuer {cert['issuer_cn']}",
+                pattern="tls_certificate",
+                interpretation=(
+                    "Suspicious TLS Certificate | self-signed, expired "
+                    "or mismatched certificate | private PKI, internal "
+                    "service, TLS inspection")))
+    return findings, data

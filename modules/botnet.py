@@ -20,6 +20,7 @@ KNOWN_UDP_PORTS = {
     4500, 4739, 4789, 5060, 5353, 5355, 5349, 5678, 5683, 6081,
     51820, 47808,
 }
+AUTH_PORTS = {21, 22, 23, 139, 445, 1433, 3306, 3389, 5432, 5900}
 HTTP_REQUEST = re.compile(
     rb"^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH) ([^ \r\n]+) HTTP/1\.[01]")
 IRC_LINE = re.compile(
@@ -186,7 +187,10 @@ def analyze_frames(frames, named_destinations=None):
     candidates = _periodic_candidates(frames, named_destinations)
     shown_candidates = candidates[:12]
     for item in shown_candidates:
-        is_c2 = len(item["signals"]) >= 3 and not item.get("jittered")
+        auth_service = item["protocol"] == "TCP" and \
+            item["port"] in AUTH_PORTS
+        is_c2 = len(item["signals"]) >= 3 and \
+            not item.get("jittered") and not auth_service
         pattern = "c2_beacon" if is_c2 else "periodic_beacon"
         title = (f"Possible C2 beaconing: {item['src']} -> "
                  f"{item['dst']}:{item['port']}" if is_c2 else
@@ -206,6 +210,13 @@ def analyze_frames(frames, named_destinations=None):
                             "proven by timing alone. Legitimate "
                             "telemetry, update checks and sync clients "
                             "are the alternative.")
+        elif auth_service:
+            description += (" The destination is an authentication "
+                            "service, so repeated short connections "
+                            "are explained first as login attempts or "
+                            "brute force, not C2 beaconing. "
+                            "Independent signals: "
+                            + "; ".join(item["signals"]) + ".")
         elif item.get("jittered"):
             description += (" High timing jitter (MAD/median "
                             f"{item['mad_ratio']:.2f}), so this stays "
@@ -243,7 +254,7 @@ def analyze_frames(frames, named_destinations=None):
                                   item["dst"]))
     fleet_groups = defaultdict(list)
     for item in candidates:
-        if item.get("jittered"):
+        if item.get("jittered") or item["port"] in AUTH_PORTS:
             continue
         fleet_groups[(item["dst"], item["protocol"], item["port"])].append(item)
     for (dst, protocol, port), group in fleet_groups.items():
@@ -322,7 +333,8 @@ def analyze_frames(frames, named_destinations=None):
                     host["http_encoded"] += 1
     beacon_hosts = Counter(item["src"] for item in candidates
                            if len(item["signals"]) >= 3
-                           and not item.get("jittered"))
+                           and not item.get("jittered")
+                           and item["port"] not in AUTH_PORTS)
     for src, host in hosts.items():
         signals = []
         strong = []

@@ -21,7 +21,7 @@ The pcap can lie. Looktheshark does not: every finding carries its evidence, a c
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-**Current release: LookTheShark 3.0.0 Fenix.** Major updates carry a name. Fenix is the corpus-trained release: real public captures were used to segment the interface, widen protocol recognition, and remove false positives found in real traffic. The 3.0.0 Fenix update was trained against public Bluetooth captures and a public botnet capture: Bluetooth is now read at HCI, BLE link layer, L2CAP, SDP, ATT and SMP level, and botnet/C2 shape detection no longer depends on TLS port 443 alone. Looktheshark is also the pioneer piece of a future security framework: the capture translator the rest can build around.
+**Current release: LookTheShark 3.5.0 Injury.** Major updates carry a name. Injury is the blind-spot release: seven synthetic attacks that previously produced no findings (SYN flood, SSH brute force, ICMP tunnel, LLMNR/NBNS poisoning, IPv6 port scan, rogue Router Advertisement and SQLi with a sqlmap user-agent) were reproduced with fixtures kept in `tests/fixtures/injury/`, fixed in the native engine so they are detected with and without tshark, and then checked against public captures and a benign control. Fenix remains the corpus-trained release underneath it: Bluetooth at HCI and BLE level, and botnet/C2 shape detection that does not depend on TLS port 443 alone. Looktheshark is also the pioneer piece of a future security framework: the capture translator the rest can build around.
 
 ## What you get
 
@@ -227,6 +227,19 @@ LookTheShark/
 The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and Looktheshark loads them on the next run.
 
 ## Changelog
+
+### LookTheShark 3.5.0 Injury
+
+Trained against synthetic fixtures in `tests/fixtures/injury/` and public captures kept out of git: Wireshark Sample Captures for Wi-Fi and Kerberos, OTRF Mordor and PCAP-ATTACK samples for PsExec, WMI, Responder-style NTLM and Kerberos spraying, CIC-DDoS2019 subsets for SYN flood and DNS amplification, and a Malware Traffic Analysis Emotet infection. The previous release produced no findings on seven reproduced attacks in limited mode; Injury detects all seven with and without tshark.
+
+- Attack detection in the native engine, so limited mode and Termux get it too: brute force against SSH, FTP, RDP, SMB, Telnet and database ports plus HTTP login and Kerberos password spraying; SYN, UDP and ICMP floods; reflection amplification and fragmented floods; IPv4 and IPv6 port scans; rogue Router Advertisements and NDP spoofing. IPv6 is read by the beaconing, portscan and exfiltration paths, not only IPv4.
+- Identity attacks: LLMNR, NBNS and mDNS poisoning by answer volume and distinct names; NTLM type 3 authentication named without repeating hashes; Kerberoasting and AS-REP roasting by RC4 ticket shape; SMB lateral movement from admin shares together with DCERPC svcctl, WMI or PsExec service evidence, so `lateral_movement_smb` is emitted; forged STP BPDUs emit `stp_attack`. Both patterns existed in the MITRE map before and were never produced.
+- TLS without tshark: JA3, JA3S and JA4 are computed natively from ClientHello and ServerHello, with SNI and ALPN, and certificates are parsed for self-signed, expired, not-yet-valid and SNI name mismatch. The fingerprint database keeps its verified JA3 entries and gains JA3S and JA4 sections for verified hashes.
+- Tunnels and web attacks: ICMP echo tunnels by payload size and entropy; SQL injection, XSS, path traversal, webshell, command injection and Log4Shell patterns over the request line and body, plus offensive-tool user-agents. Strong SQL injection, XSS and path traversal patterns also scan Cookie, Referer and forwarding headers; weaker patterns stay out of headers, where cookie separators and session values produced false positives on benign browsing.
+- Wi-Fi and linktypes: IEEE 802.11 and radiotap are parsed for beacons, SSID, channel, security, deauthentication reason and EAPOL key messages, with deauth flood, evil twin and WPA handshake findings. PPP, PPP HDLC, raw IPv4 and IPv6, NFLOG, USB Linux mmapped and IEEE 802.15.4 linktypes no longer fail the capture.
+- Exfiltration is adaptive and bidirectional: the threshold comes from the median pair volume of the same capture with a 5 MB floor, and a one-way ratio is required, so ordinary downloads do not read as exfiltration.
+- Second blind-spot pass, reproduced with fixtures before fixing: slow or jittered brute force below threshold and attempts inside one session degrade to suspicious instead of silence; FIN, NULL, XMAS and ACK stealth scans are named; low-rate SYN, UDP and ICMP bursts degrade only with half-open or many-source corroboration; ICMP data split into small encoded chunks is suspected by flow aggregate; targeted LLMNR, NBNS and mDNS poisoning needs at least two corroborating signals; periodic logins to an authentication service are no longer labeled C2 beaconing.
+- Every new pattern carries a MITRE entry and a regression test. Validated against the benign CTU-Normal-20 control for new false positives, and against tshark as ground truth on the public corpus.
 
 ### LookTheShark 3.0.0 Fenix
 

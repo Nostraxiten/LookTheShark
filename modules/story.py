@@ -1572,6 +1572,14 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                          "actions": [], "candidates": []}
     findings.extend(botnet_result["findings"])
     attack_events.extend(botnet_result["attack_events"])
+    try:
+        from modules.attacks import analyze_frames as _attacks_analyze
+        attacks_result = _attacks_analyze(all_frames)
+    except Exception:
+        attacks_result = {"findings": [], "attack_events": [],
+                          "actions": []}
+    findings.extend(attacks_result["findings"])
+    attack_events.extend(attacks_result["attack_events"])
     for mac, src, when, text, conf in botnet_result["actions"]:
         dev = None
         if mac:

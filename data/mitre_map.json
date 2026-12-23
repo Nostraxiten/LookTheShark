@@ -172,5 +172,185 @@
     "name": "Endpoint Denial of Service",
     "tactic": "Impact",
     "description": "Malformed Bluetooth frames whose declared structure does not fit the captured bytes."
+  },
+  "syn_flood": {
+    "id": "T1498.001",
+    "name": "Direct Network Flood",
+    "tactic": "Impact",
+    "description": "Direct Network Flood observed in capture traffic."
+  },
+  "udp_flood": {
+    "id": "T1498.001",
+    "name": "Direct Network Flood",
+    "tactic": "Impact",
+    "description": "Direct Network Flood observed in capture traffic."
+  },
+  "icmp_flood": {
+    "id": "T1498.001",
+    "name": "Direct Network Flood",
+    "tactic": "Impact",
+    "description": "Direct Network Flood observed in capture traffic."
+  },
+  "amplification": {
+    "id": "T1498.002",
+    "name": "Reflection Amplification",
+    "tactic": "Impact",
+    "description": "Reflection Amplification observed in capture traffic."
+  },
+  "brute_force": {
+    "id": "T1110",
+    "name": "Brute Force",
+    "tactic": "Credential Access",
+    "description": "Brute Force observed in capture traffic."
+  },
+  "rogue_ra": {
+    "id": "T1557",
+    "name": "Adversary-in-the-Middle",
+    "tactic": "Credential Access, Collection",
+    "description": "Adversary-in-the-Middle observed in capture traffic."
+  },
+  "ndp_spoof": {
+    "id": "T1557",
+    "name": "Adversary-in-the-Middle",
+    "tactic": "Credential Access, Collection",
+    "description": "Adversary-in-the-Middle observed in capture traffic."
+  },
+  "name_poisoning": {
+    "id": "T1557.001",
+    "name": "LLMNR/NBT-NS Poisoning and SMB Relay",
+    "tactic": "Credential Access, Collection",
+    "description": "LLMNR/NBT-NS Poisoning and SMB Relay observed in capture traffic."
+  },
+  "ntlm_auth": {
+    "id": "T1187",
+    "name": "Forced Authentication",
+    "tactic": "Credential Access",
+    "description": "Forced Authentication observed in capture traffic."
+  },
+  "kerberoasting": {
+    "id": "T1558.003",
+    "name": "Kerberoasting",
+    "tactic": "Credential Access",
+    "description": "Kerberoasting observed in capture traffic."
+  },
+  "asrep_roasting": {
+    "id": "T1558.004",
+    "name": "AS-REP Roasting",
+    "tactic": "Credential Access",
+    "description": "AS-REP Roasting observed in capture traffic."
+  },
+  "tls_certificate": {
+    "id": "T1071.001",
+    "name": "Web Protocols",
+    "tactic": "Command and Control",
+    "description": "Suspicious TLS certificate observed in capture traffic."
+  },
+  "icmp_tunnel": {
+    "id": "T1572",
+    "name": "Protocol Tunneling",
+    "tactic": "Command and Control",
+    "description": "Protocol Tunneling observed in capture traffic."
+  },
+  "sql_injection": {
+    "id": "T1190",
+    "name": "Exploit Public-Facing Application",
+    "tactic": "Initial Access",
+    "description": "Exploit Public-Facing Application observed in capture traffic."
+  },
+  "xss": {
+    "id": "T1189",
+    "name": "Drive-by Compromise",
+    "tactic": "Initial Access",
+    "description": "Drive-by Compromise observed in capture traffic."
+  },
+  "path_traversal": {
+    "id": "T1083",
+    "name": "File and Directory Discovery",
+    "tactic": "Discovery",
+    "description": "File and Directory Discovery observed in capture traffic."
+  },
+  "webshell": {
+    "id": "T1505.003",
+    "name": "Web Shell",
+    "tactic": "Persistence",
+    "description": "Web Shell observed in capture traffic."
+  },
+  "command_injection": {
+    "id": "T1190",
+    "name": "Exploit Public-Facing Application",
+    "tactic": "Initial Access",
+    "description": "Exploit Public-Facing Application observed in capture traffic."
+  },
+  "offensive_tool": {
+    "id": "T1595",
+    "name": "Active Scanning",
+    "tactic": "Reconnaissance",
+    "description": "Active Scanning observed in capture traffic."
+  },
+  "wifi_deauth": {
+    "id": "T1498",
+    "name": "Network Denial of Service",
+    "tactic": "Impact",
+    "description": "Network Denial of Service observed in capture traffic."
+  },
+  "evil_twin": {
+    "id": "T1200",
+    "name": "Hardware Additions",
+    "tactic": "Initial Access",
+    "description": "Hardware Additions observed in capture traffic."
+  },
+  "wpa_handshake": {
+    "id": "T1557",
+    "name": "Adversary-in-the-Middle",
+    "tactic": "Credential Access, Collection",
+    "description": "Adversary-in-the-Middle observed in capture traffic."
+  },
+  "log4shell": {
+    "id": "T1190",
+    "name": "Exploit Public-Facing Application",
+    "tactic": "Initial Access",
+    "description": "Log4Shell JNDI lookup observed in capture traffic."
+  },
+  "brute_force_suspected": {
+    "id": "T1110",
+    "name": "Brute Force",
+    "tactic": "Credential Access",
+    "description": "Repeated authentication attempts below the confirmed brute-force threshold or inside one session."
+  },
+  "stealth_portscan": {
+    "id": "T1046",
+    "name": "Network Service Discovery",
+    "tactic": "Discovery",
+    "description": "FIN, NULL, XMAS or ACK TCP probes without SYN covering many ports."
+  },
+  "syn_flood_suspected": {
+    "id": "T1498.001",
+    "name": "Direct Network Flood",
+    "tactic": "Impact",
+    "description": "Flood-shaped burst below the confirmed flood threshold with corroborating half-open or many-source shape."
+  },
+  "udp_flood_suspected": {
+    "id": "T1498.001",
+    "name": "Direct Network Flood",
+    "tactic": "Impact",
+    "description": "Flood-shaped burst below the confirmed flood threshold with corroborating half-open or many-source shape."
+  },
+  "icmp_flood_suspected": {
+    "id": "T1498.001",
+    "name": "Direct Network Flood",
+    "tactic": "Impact",
+    "description": "Flood-shaped burst below the confirmed flood threshold with corroborating half-open or many-source shape."
+  },
+  "icmp_tunnel_suspected": {
+    "id": "T1572",
+    "name": "Protocol Tunneling",
+    "tactic": "Command and Control",
+    "description": "Sustained variable-size high-entropy ICMP echo payloads in small chunks."
+  },
+  "name_poisoning_suspected": {
+    "id": "T1557.001",
+    "name": "LLMNR/NBT-NS Poisoning and SMB Relay",
+    "tactic": "Credential Access, Collection",
+    "description": "Low-volume local name answers with at least two corroborating poisoning signals."
   }
 }

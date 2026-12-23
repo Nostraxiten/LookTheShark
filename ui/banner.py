@@ -14,8 +14,8 @@ from rich.align import Align
 # ──────────────────────────────────────────────────────
 # Framework version
 # ──────────────────────────────────────────────────────
-VERSION    = "3.0.0"
-RELEASE    = "LookTheShark 3.0.0 Fenix"
+VERSION    = "3.5.0"
+RELEASE    = "LookTheShark 3.5.0 Injury"
 AUTHOR     = "@nostraxiten"
 TAGLINE    = "Forensic translator for network captures"
 DISCLAIMER = "Analyze only own or authorized captures"
