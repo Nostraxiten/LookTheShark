@@ -219,6 +219,12 @@ def render_findings(findings, presentation="new", width=None):
             body.append(f"      Evidence: {f.evidence}")
         if getattr(f, "mitre_name", ""):
             body.append(f"      MITRE: {f.mitre_name}")
+        if getattr(f, "interpretation", ""):
+            parts = [p.strip() for p in f.interpretation.split("|")]
+            if len(parts) == 3:
+                body.append(f"      Legitimate / FP context: {parts[2]}")
+        if getattr(f, "recommendation", ""):
+            body.append(f"      Next step: {f.recommendation}")
     if normalize_presentation(presentation) == "legacy":
         lines = part_banner(7, "FINDINGS") + section_block("FINDINGS", body)
     else:

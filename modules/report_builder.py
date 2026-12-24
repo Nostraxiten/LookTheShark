@@ -25,36 +25,46 @@ MODULE_ID   = "report"
 # ──────────────────────────────────────────────────────
 # IP anonymisation
 # ──────────────────────────────────────────────────────
-_ANONYMIZE_MAP = {}
-_ANON_COUNTER = 65  # 65 = 'A'
+_IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
-def _anonymize_ip(ip_str: str) -> str:
-    global _ANON_COUNTER
-    if ip_str not in _ANONYMIZE_MAP:
-        _ANONYMIZE_MAP[ip_str] = f"host-{chr(_ANON_COUNTER)}"
-        _ANON_COUNTER += 1
-        if _ANON_COUNTER > 90:  # Z
-            _ANON_COUNTER = 65
-    return _ANONYMIZE_MAP[ip_str]
 
-def anonymize_findings(findings: List[Finding]) -> List[Finding]:
-    """Replaces IP addresses in findings when anonymisation is requested."""
-    import re
-    ip_pattern = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+def _index_to_label(index: int) -> str:
+    """Convert 0 -> host-A, ..., 25 -> host-Z, 26 -> host-AA, ..."""
+    chars = []
+    n = index
+    while True:
+        chars.append(chr(65 + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "host-" + "".join(reversed(chars))
+
+
+def _anonymize_text(text: str, mapping: dict) -> str:
+    if not text:
+        return text
+
+    def _repl(match):
+        ip = match.group(0)
+        if ip not in mapping:
+            mapping[ip] = _index_to_label(len(mapping))
+        return mapping[ip]
+
+    return _IP_PATTERN.sub(_repl, text)
+
+
+def anonymize_findings(findings: List[Finding], mapping: dict = None) -> List[Finding]:
+    """Replaces IP addresses in findings without partial-substring collisions."""
+    if mapping is None:
+        mapping = {}
 
     anonymized = []
     for f in findings:
         f_copy = dataclasses.replace(f)
-
-        # Find all IPs in description and evidence
-        ips = set(ip_pattern.findall(f_copy.description) + ip_pattern.findall(f_copy.evidence))
-
-        for ip in ips:
-            anon = _anonymize_ip(ip)
-            f_copy.description = f_copy.description.replace(ip, anon)
-            f_copy.evidence    = f_copy.evidence.replace(ip, anon)
-            f_copy.title       = f_copy.title.replace(ip, anon)
-
+        f_copy.title = _anonymize_text(f_copy.title, mapping)
+        f_copy.description = _anonymize_text(f_copy.description, mapping)
+        f_copy.evidence = _anonymize_text(f_copy.evidence, mapping)
+        f_copy.devices = _anonymize_text(f_copy.devices, mapping)
         anonymized.append(f_copy)
 
     return anonymized
@@ -197,9 +207,12 @@ def numbered_report_base(config, capture_info):
 def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> None:
     """Generates all reports requested by the user."""
 
-    # Anonymise if requested
+    # Anonymise if requested (one shared mapping per report run)
+    story_text = config.get("story_text", "")
     if config.get("anonymize", False):
-        findings_to_export = aggregate_findings(anonymize_findings(findings))
+        anon_map = {}
+        findings_to_export = aggregate_findings(anonymize_findings(findings, anon_map))
+        story_text = _anonymize_text(story_text, anon_map)
     else:
         findings_to_export = aggregate_findings(findings)
 
@@ -213,7 +226,7 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
 
     if "md" in fmt:
         path = f"{base_name}.md"
-        export_markdown(findings_to_export, capture_info, path, config.get("story_text", ""), config.get("synthetic_notice", ""))
+        export_markdown(findings_to_export, capture_info, path, story_text, config.get("synthetic_notice", ""))
         print(f"[+] Markdown report generated: {path}")
 
     if "html" in fmt:

@@ -18,42 +18,60 @@ MODULE_NAME = "Layer 2 / Local Network"
 MODULE_ID   = "layer2"
 
 
+_IGNORED_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}
+_VRRP_HSRP_PREFIXES = ("00:00:5e:00:01:", "00:00:0c:07:ac:", "00:00:0c:9f:f")
+
+
 def detect_arp_anomalies(packets) -> List[Finding]:
     """Detects multiple MAC addresses claiming the same IP (possible ARP spoofing)."""
     findings = []
-    
+
     # ip -> set(macs)
     ip_mac_map = defaultdict(set)
-    
+
     for pkt in packets:
         if hasattr(pkt, "arp"):
-            sender_mac = safe_get_attr(pkt, "arp", "src_hw_mac")
+            sender_mac = safe_get_attr(pkt, "arp", "src_hw_mac").lower()
             sender_ip = safe_get_attr(pkt, "arp", "src_proto_ipv4")
-            
-            if sender_mac and sender_ip and sender_ip != "0.0.0.0":
+
+            if (
+                sender_mac
+                and sender_mac not in _IGNORED_MACS
+                and sender_ip
+                and sender_ip != "0.0.0.0"
+            ):
                 ip_mac_map[sender_ip].add(sender_mac)
-                
+
     for ip, macs in ip_mac_map.items():
         if len(macs) > 1:
+            sorted_macs = sorted(macs)
+            has_redundancy_mac = any(m.startswith(_VRRP_HSRP_PREFIXES) for m in sorted_macs)
             findings.append(Finding(
                 title=f"Possible ARP Spoofing detected for IP {ip}",
                 description=(
                     f"Multiple MAC addresses ({len(macs)}) claim IP {ip}. "
-                    f"Strong indicator of ARP cache poisoning or severe network conflict. "
-                    f"Review manually."
+                    + ("One or more MACs match VRRP/HSRP virtual router prefixes, "
+                       "which can occur legitimately during gateway failover. "
+                       if has_redundancy_mac else
+                       "Strong indicator of ARP cache poisoning or severe network conflict. ")
+                    + "Review manually."
                 ),
-                severity="critical",
-                confidence=Confidence.HIGH,
+                severity="medium" if has_redundancy_mac else "critical",
+                confidence=Confidence.LOW if has_redundancy_mac else Confidence.HIGH,
                 module=MODULE_ID,
-                evidence=f"MACs observed: {', '.join(macs)}",
+                evidence=f"MACs observed: {', '.join(sorted_macs)}",
                 pattern="arp_spoof",
                 interpretation=(
                     "ARP Cache Poisoning / Man-in-the-Middle | "
                     "Multiple MAC addresses claiming ownership of a single IP address | "
                     "IP address conflict, virtual machine migration, VRRP/HSRP router failover, or network interface bonding/teaming"
-                )
+                ),
+                recommendation=(
+                    f"Verify switch MAC address tables for {ip} and enable Dynamic ARP Inspection (DAI) "
+                    "on access switches if not caused by VRRP/HSRP failover."
+                ),
             ))
-            
+
     return findings
 
 

@@ -5,6 +5,7 @@ Matches IPs and domains in the capture against local threat intelligence feeds.
 Never performs live queries to external APIs.
 """
 
+import ipaddress
 import os
 from collections import defaultdict
 from typing import List
@@ -43,11 +44,12 @@ def _load_feeds():
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                        
-                    if any(c.isalpha() for c in line):
-                        _FEEDS["domains"].add(line.lower())
-                    else:
+
+                    try:
+                        ipaddress.ip_address(line)
                         _FEEDS["ips"].add(line)
+                    except ValueError:
+                        _FEEDS["domains"].add(line.lower())
         except Exception:
             pass
             
@@ -55,15 +57,17 @@ def _load_feeds():
 
 
 def extract_entities(packets) -> tuple:
-    """Extracts all unique public IPs and domains from capture."""
+    """Extracts all unique public IPs (IPv4/IPv6) and domains from capture."""
     ips = set()
     domains = set()
-    
+
     for pkt in packets:
-        src = safe_get_attr(pkt, "ip", "src")
-        dst = safe_get_attr(pkt, "ip", "dst")
-        if src and not is_private_ip(src): ips.add(src)
-        if dst and not is_private_ip(dst): ips.add(dst)
+        src = safe_get_attr(pkt, "ip", "src") or safe_get_attr(pkt, "ipv6", "src")
+        dst = safe_get_attr(pkt, "ip", "dst") or safe_get_attr(pkt, "ipv6", "dst")
+        if src and not is_private_ip(src):
+            ips.add(src)
+        if dst and not is_private_ip(dst):
+            ips.add(dst)
         
         if hasattr(pkt, "dns"):
             query_name = safe_get_attr(pkt, "dns", "qry_name", "")
@@ -113,8 +117,18 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
             confidence=Confidence.HIGH,
             module=MODULE_ID,
             evidence=f"Destination/Source IP: {ip}",
+            pattern="malicious_ip",
+            interpretation=(
+                "Threat Intelligence IP Match | "
+                "Public IP matched a local offline reputation feed | "
+                "Shared CDN/cloud hosting IP previously abused, sinkholed domain, or stale reputation feed entry"
+            ),
+            recommendation=(
+                f"Check which local host communicated with {ip}, inspect payload/SNI context, "
+                "and verify whether the feed entry is still active."
+            ),
         ))
-        
+
     for dom in malicious_domains:
         findings.append(Finding(
             title=f"Malicious domain contacted: {dom}",
@@ -123,6 +137,16 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
             confidence=Confidence.HIGH,
             module=MODULE_ID,
             evidence=f"Queried domain / SNI: {dom}",
+            pattern="malicious_domain",
+            interpretation=(
+                "Threat Intelligence Domain Match | "
+                "DNS query, HTTP Host, or TLS SNI matched a local offline reputation feed | "
+                "Security researcher/sandbox lookup, browser prefetch, or outdated blocklist entry"
+            ),
+            recommendation=(
+                f"Confirm whether the DNS/TLS request for {dom} succeeded and isolate the initiating "
+                "endpoint if unexpected."
+            ),
         ))
 
     if findings:

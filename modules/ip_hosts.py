@@ -89,6 +89,8 @@ def get_top_talkers(ip_stats: dict, n: int = 10) -> list:
         ranked.append({
             "ip": ip,
             "total_bytes": total_bytes,
+            "bytes_src": s["bytes_src"],
+            "bytes_dst": s["bytes_dst"],
             "total_pkts": total_pkts,
             "private": is_private_ip(ip),
             "geo": _geolocate(ip),
@@ -151,16 +153,20 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
             title_style="bold white",
         )
         table.add_column("IP", style="bold cyan", width=18)
-        table.add_column("Type", width=8)
-        table.add_column("Packets", justify="right", width=10)
-        table.add_column("Bytes", justify="right", width=12)
-        table.add_column("Geo", style="dim", width=25)
+        table.add_column("Type", width=6)
+        table.add_column("Packets", justify="right", width=9)
+        table.add_column("Sent", justify="right", width=11)
+        table.add_column("Received", justify="right", width=11)
+        table.add_column("Total", justify="right", width=11)
+        table.add_column("Geo", style="dim", width=20)
 
         for t in top_talkers[:10]:
             tipo = "[dim]LAN[/]" if t["private"] else "[bold white]WAN[/]"
             table.add_row(
                 t["ip"], tipo,
                 f"{t['total_pkts']:,}",
+                format_bytes(t["bytes_src"]),
+                format_bytes(t["bytes_dst"]),
                 format_bytes(t["total_bytes"]),
                 t["geo"],
             )

@@ -74,6 +74,25 @@ class Finding:
     interpretation: str = ""
     count: int = 1
     devices: str = ""
+    recommendation: str = ""
+
+
+_CONFIDENCE_RANK = {
+    Confidence.LOW: 0,
+    Confidence.MEDIUM: 1,
+    Confidence.HIGH: 2,
+}
+
+
+def filter_by_confidence(findings: List[Finding], threshold: str = "low") -> List[Finding]:
+    """Filter findings to those meeting at least the given confidence threshold."""
+    min_rank = _CONFIDENCE_RANK.get((threshold or "low").lower(), 0)
+    if min_rank <= 0:
+        return list(findings)
+    return [
+        f for f in findings
+        if _CONFIDENCE_RANK.get((f.confidence or "low").lower(), 0) >= min_rank
+    ]
 
 
 # ──────────────────────────────────────────────────────

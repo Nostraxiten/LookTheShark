@@ -34,24 +34,56 @@
     </div>
 
     <h2>Executive Summary</h2>
-    <p>Network capture analysis revealed <strong>{{ findings|length }}</strong> security finding(s). Manual review of events marked Critical or High is required to confirm or rule out incidents.</p>
+    <p>Network capture analysis revealed <strong>{{ findings|length }}</strong> security finding(s). Manual review of events marked Critical or High is required to confirm or rule out incidents, taking into account the legitimate alternatives listed below.</p>
+    {% set critical = findings|selectattr('severity', 'equalto', 'critical')|list %}
+    {% set high = findings|selectattr('severity', 'equalto', 'high')|list %}
+    {% set medium = findings|selectattr('severity', 'equalto', 'medium')|list %}
+    {% set low = findings|selectattr('severity', 'equalto', 'low')|list %}
+    {% set info = findings|selectattr('severity', 'equalto', 'info')|list %}
+    <ul>
+        <li><strong>CRITICAL:</strong> {{ critical|length }}</li>
+        <li><strong>HIGH:</strong> {{ high|length }}</li>
+        <li><strong>MEDIUM:</strong> {{ medium|length }}</li>
+        <li><strong>LOW/INFO:</strong> {{ low|length + info|length }}</li>
+    </ul>
 
     <h2>Findings Detail</h2>
 
     {% for f in findings %}
     <div class="finding sev-{{ f.severity }}">
-        <h3><span class="badge bg-{{ f.severity }}">{{ f.severity|upper }}</span> {{ f.title }}</h3>
+        <h3><span class="badge bg-{{ f.severity }}">{{ f.severity|upper }}</span> {{ f.title }}{% if f.count and f.count > 1 %} (x{{ f.count }}){% endif %}</h3>
         <p><strong>Description:</strong> {{ f.description }}</p>
 
+        {% if f.evidence %}
         <p><strong>Evidence:</strong></p>
         <div class="evidence">{{ f.evidence }}</div>
+        {% endif %}
 
         <ul style="margin-top: 15px;">
             <li><strong>Detecting Module:</strong> <code>{{ f.module }}</code></li>
+            <li><strong>Analyser Confidence:</strong> {{ f.confidence|capitalize }}</li>
+            {% if f.timestamp %}
+            <li><strong>First Observed:</strong> <code>{{ f.timestamp }}</code></li>
+            {% endif %}
+            {% if f.devices %}
+            <li><strong>Devices Involved:</strong> <code>{{ f.devices }}</code></li>
+            {% endif %}
             {% if f.mitre_name %}
             <li><strong>MITRE ATT&CK Technique:</strong> {{ f.mitre_name }}</li>
             {% endif %}
-            <li><strong>Analyser Confidence:</strong> {{ f.confidence|capitalize }}</li>
+            {% if f.interpretation %}
+            {% set parts = f.interpretation.split('|') %}
+            {% if parts|length == 3 %}
+            <li><strong>Attack / Anomaly Pattern:</strong> {{ parts[0]|trim }}</li>
+            <li><strong>Technical Signal:</strong> {{ parts[1]|trim }}</li>
+            <li><strong>Possible False Positive / Legitimate Context:</strong> {{ parts[2]|trim }}</li>
+            {% else %}
+            <li><strong>Interpretation:</strong> {{ f.interpretation }}</li>
+            {% endif %}
+            {% endif %}
+            {% if f.recommendation %}
+            <li><strong>Recommended Verification / Action:</strong> {{ f.recommendation }}</li>
+            {% endif %}
         </ul>
     </div>
     {% else %}

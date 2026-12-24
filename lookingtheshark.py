@@ -56,7 +56,10 @@ from ui.presentation import (normalize_presentation, render_story,
                              display_width)
 
 # ── Import modules ────────────────────────────────────
-from modules import Finding, aggregate_findings, reset_raw_findings, raw_findings
+from modules import (
+    Finding, aggregate_findings, reset_raw_findings, raw_findings,
+    filter_by_confidence,
+)
 import modules.ip_hosts
 import modules.protocols
 import modules.file_extraction
@@ -270,6 +273,8 @@ def run_analysis(
             progress.update(mod_task, description="[green]Modules analysed[/]", status=f"{len(modules_to_run)}/{len(modules_to_run)}")
 
         all_findings = aggregate_findings(all_findings)
+        all_findings = filter_by_confidence(
+            all_findings, config.get("confidence_threshold", "low"))
         config["findings_raw"] = raw_findings() or list(all_findings)
         if normalize_presentation(
                 config.get("presentation", "new")) != "simplified":

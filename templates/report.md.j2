@@ -8,32 +8,67 @@
 
 ## Executive Summary
 
-Network capture analysis revealed **{{ findings|length }}** security finding(s). Manual review of events marked Critical or High is required to confirm or rule out incidents.
+Network capture analysis revealed **{{ findings|length }}** security finding(s). Manual review of events marked Critical or High is required to confirm or rule out incidents, taking into account the **Legitimate Alternatives / False Positive Reasons** listed under each finding.
 
 {% set critical = findings|selectattr('severity', 'equalto', 'critical')|list %}
 {% set high = findings|selectattr('severity', 'equalto', 'high')|list %}
 {% set medium = findings|selectattr('severity', 'equalto', 'medium')|list %}
 {% set low = findings|selectattr('severity', 'equalto', 'low')|list %}
+{% set info = findings|selectattr('severity', 'equalto', 'info')|list %}
 
 - **CRITICAL**: {{ critical|length }}
 - **HIGH**: {{ high|length }}
 - **MEDIUM**: {{ medium|length }}
-- **LOW/INFO**: {{ low|length }}
+- **LOW/INFO**: {{ low|length + info|length }}
+
+{% set mitre_findings = findings|selectattr('mitre_name')|list %}
+{% if mitre_findings %}
+---
+
+## MITRE ATT&CK Coverage
+
+| Technique | Finding | Severity | Confidence |
+| --- | --- | --- | --- |
+{% for f in mitre_findings %}
+| {{ f.mitre_name }} | {{ f.title }} | {{ f.severity|upper }} | {{ f.confidence|capitalize }} |
+{% endfor %}
+{% endif %}
 
 ---
 
 ## Findings Detail
 
 {% for f in findings %}
-### [{{ f.severity|upper }}] {{ f.title }}
+### [{{ f.severity|upper }}] {{ f.title }}{% if f.count and f.count > 1 %} (x{{ f.count }}){% endif %}
 
 - **Description**: {{ f.description }}
 - **Detecting Module**: `{{ f.module }}`
+- **Analyser Confidence**: {{ f.confidence|capitalize }}
+{% if f.timestamp %}
+- **First Observed**: `{{ f.timestamp }}`
+{% endif %}
+{% if f.evidence %}
 - **Evidence**: `{{ f.evidence }}`
+{% endif %}
+{% if f.devices %}
+- **Devices Involved**: `{{ f.devices }}`
+{% endif %}
 {% if f.mitre_name %}
 - **MITRE ATT&CK Technique**: {{ f.mitre_name }}
 {% endif %}
-- **Analyser Confidence**: {{ f.confidence|capitalize }}
+{% if f.interpretation %}
+{% set parts = f.interpretation.split('|') %}
+{% if parts|length == 3 %}
+- **Attack / Anomaly Pattern**: {{ parts[0]|trim }}
+- **Technical Signal**: {{ parts[1]|trim }}
+- **Possible False Positive / Legitimate Context**: {{ parts[2]|trim }}
+{% else %}
+- **Interpretation**: {{ f.interpretation }}
+{% endif %}
+{% endif %}
+{% if f.recommendation %}
+- **Recommended Verification / Action**: {{ f.recommendation }}
+{% endif %}
 
 {% else %}
 *No security anomalies found in this capture.*

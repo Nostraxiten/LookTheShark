@@ -112,6 +112,37 @@ def extract_dns_queries(packets) -> list:
     return queries
 
 
+# Benign infrastructure suffixes that frequently use high-entropy hashes or long labels
+_BENIGN_INFRA_SUFFIXES = (
+    ".in-addr.arpa",
+    ".ip6.arpa",
+    ".local",
+    ".arpa",
+)
+_CDN_CLOUD_SUFFIXES = (
+    "cloudfront.net",
+    "amazonaws.com",
+    "googleusercontent.com",
+    "googleapis.com",
+    "akamaiedge.net",
+    "akadns.net",
+    "edgekey.net",
+    "azureedge.net",
+    "fastly.net",
+    "1e100.net",
+)
+
+
+def _is_benign_infra_domain(domain: str) -> bool:
+    """Return True for reverse-DNS, mDNS/DNS-SD, or DKIM service labels."""
+    d = domain.lower().rstrip(".")
+    if d.endswith(_BENIGN_INFRA_SUFFIXES):
+        return True
+    if "._domainkey." in d or d.startswith("_") or "._tcp." in d or "._udp." in d:
+        return True
+    return False
+
+
 def detect_dga(queries: list) -> List[Finding]:
     """Detects domains with high entropy (possible DGA)."""
     findings = []
@@ -119,7 +150,7 @@ def detect_dga(queries: list) -> List[Finding]:
 
     for q in queries:
         domain = q["name"].lower().rstrip(".")
-        if domain in checked:
+        if domain in checked or _is_benign_infra_domain(domain):
             continue
         checked.add(domain)
 
@@ -129,15 +160,18 @@ def detect_dga(queries: list) -> List[Finding]:
             if len(parts) >= 2 and len(parts[-2]) <= 3:
                 continue
 
+            is_cdn = any(domain == s or domain.endswith("." + s) for s in _CDN_CLOUD_SUFFIXES)
             findings.append(Finding(
                 title=f"High entropy domain: {domain}",
                 description=(
                     f"Shannon entropy: {ent:.2f} (threshold: {ENTROPY_THRESHOLD}). "
-                    f"Could indicate an algorithmically generated domain (DGA). "
-                    f"Review manually."
+                    + ("Matches a known CDN/cloud provider suffix where randomized subdomains are common. "
+                       if is_cdn else
+                       "Could indicate an algorithmically generated domain (DGA). ")
+                    + "Review manually."
                 ),
-                severity="medium",
-                confidence=Confidence.MEDIUM,
+                severity="low" if is_cdn else "medium",
+                confidence=Confidence.LOW if is_cdn else Confidence.MEDIUM,
                 module=MODULE_ID,
                 evidence=f"Query from {q['src']} -> {q['dst']}",
                 pattern="dga",
@@ -146,7 +180,11 @@ def detect_dga(queries: list) -> List[Finding]:
                     "Domain Generation Algorithms (DGA) / C2 Communication | "
                     "High Shannon entropy (>3.8) in query domain label | "
                     "Legitimate content delivery networks (CDNs), cloud load balancers, anti-spam lookups, or UUID-based API endpoints"
-                )
+                ),
+                recommendation=(
+                    f"Check NXDOMAIN responses for {domain} and verify if {q['src']} "
+                    "resolves legitimate cloud/CDN assets or unknown C2 infrastructure."
+                ),
             ))
 
     return findings
@@ -160,12 +198,10 @@ def detect_tunneling(
     """Detects potential DNS tunneling via long subdomains or sustained query rate.
 
     The rate check requires both:
-      - >= 10 query packets to the same destination
+      - >= 10 query packets from the same client to the same resolver
       - A minimum time span of *min_span* seconds (default 2 s) so that a
         brief browser burst of 10 queries in < 1 s does not fire as a false
-        positive.  The combined requirement — count AND sustained rate over a
-        meaningful window — significantly reduces false positives from
-        legitimate high-concurrency resolvers.
+        positive.
     """
     findings = []
 
@@ -173,6 +209,8 @@ def detect_tunneling(
     checked_long = set()
     for q in queries:
         domain = q["name"].lower().rstrip(".")
+        if _is_benign_infra_domain(domain):
+            continue
         parts = domain.split(".")
 
         for part in parts:
@@ -188,23 +226,27 @@ def detect_tunneling(
                     severity="high",
                     confidence=Confidence.MEDIUM,
                     module=MODULE_ID,
-                    evidence=f"Query from {q['src']}",
+                    evidence=f"Query from {q['src']} -> {q['dst']}",
                     pattern="dns_tunneling",
                     timestamp=q.get("timestamp", ""),
                     interpretation=(
                         "DNS Tunneling / Data Exfiltration | "
                         "Unusually long DNS label (>50 chars) containing encoded data payload | "
                         "Legitimate antivirus update queries, DKIM/SPF DNS records, or cryptographic handshake identifiers"
-                    )
+                    ),
+                    recommendation=(
+                        f"Inspect TXT/NULL/CNAME payloads for {domain[:40]} and check if {q['src']} "
+                        "is running an authorized security agent or a DNS tunnel client."
+                    ),
                 ))
 
-    # 2. Sustained query rate per DNS destination (queries only, not responses)
-    queries_per_dst = defaultdict(list)
+    # 2. Sustained query rate per (client_src, resolver_dst) — queries only
+    queries_per_pair = defaultdict(list)
     for q in queries:
         if not q["is_response"]:   # Fixed: only count genuine queries
-            queries_per_dst[q["dst"]].append(q)
+            queries_per_pair[(q["src"], q["dst"])].append(q)
 
-    for dst, qs in queries_per_dst.items():
+    for (src, dst), qs in queries_per_pair.items():
         if len(qs) < 10:
             continue
 
@@ -226,7 +268,7 @@ def detect_tunneling(
                 qps = len(timestamps) / span
                 if qps >= threshold:
                     findings.append(Finding(
-                        title=f"High DNS query rate towards {dst}",
+                        title=f"High DNS query rate: {src} -> {dst}",
                         description=(
                             f"{qps:.1f} queries/second sustained over {span:.0f}s "
                             f"(threshold: {threshold} qps, min window: {min_span}s). "
@@ -236,14 +278,18 @@ def detect_tunneling(
                         severity="high",
                         confidence=Confidence.MEDIUM,
                         module=MODULE_ID,
-                        evidence=f"{len(qs)} queries in {span:.0f}s",
+                        evidence=f"{src} -> {dst}: {len(qs)} queries in {span:.0f}s",
                         pattern="dns_tunneling",
                         interpretation=(
                             "DNS Tunneling / Exfiltration Rate Anomaly | "
-                            f"DNS query rate exceeding {threshold} queries/second to a single resolver "
+                            f"DNS query rate exceeding {threshold} queries/second from a single client to a resolver "
                             f"sustained over at least {min_span}s | "
                             "Legitimate high-volume recursive resolver traffic, intense web browser prefetching, or local DNS cache misses"
-                        )
+                        ),
+                        recommendation=(
+                            f"Check queried domain diversity from {src}; a single base domain with many unique "
+                            "subdomains strongly confirms DNS tunneling."
+                        ),
                     ))
 
     return findings
@@ -270,6 +316,10 @@ def run(packets, config: dict, console: Console) -> List[Finding]:
     console.print(f"  DNS Queries:       [bold white]{len(query_only)}[/]")
     console.print(f"  DNS Responses:     [bold white]{len(response_only)}[/]")
     console.print(f"  Unique Domains:    [bold white]{len(unique_domains)}[/]")
+    qtypes = Counter(q["type"] for q in query_only if q.get("type"))
+    if qtypes:
+        qtype_summary = ", ".join(f"{k}:{v}" for k, v in qtypes.most_common(6))
+        console.print(f"  Query Types:       [dim]{qtype_summary}[/]")
     console.print()
 
     # ── Most queried domains ───────────────────────────
