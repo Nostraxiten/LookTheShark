@@ -6,7 +6,7 @@ from modules import Confidence, Finding, filter_by_confidence
 from modules.behavior_heuristics import detect_exfiltration, detect_portscan
 from modules.dns_analysis import detect_dga, detect_tunneling
 from modules.layer2_anomalies import detect_arp_anomalies
-from modules.report_builder import anonymize_findings, export_markdown
+from modules.report_builder import anonymize_findings, export_html, export_markdown
 
 
 def _pkt(src, dst, sport=None, dport=None, proto="tcp", flags="0x02",
@@ -143,3 +143,29 @@ def test_markdown_report_counts_info_and_renders_interpretation(tmp_path):
     assert "Possible False Positive / Legitimate Context" in text
     assert "Legitimate C" in text
     assert "Recommended Verification / Action" in text
+
+
+def test_html_report_zap_style_and_xss_escaping(tmp_path):
+    findings = [
+        Finding(
+            title="Possible XSS <script>alert(1)</script>",
+            description="Payload <img src=x onerror=alert(1)>",
+            severity="high",
+            confidence=Confidence.MEDIUM,
+            module="attacks",
+            evidence="GET /?q=<script>alert(1)</script>",
+            interpretation="XSS | Reflected script tag | Authorized WAF test",
+            recommendation="Sanitize output encoding.",
+            mitre_name="T1190 Exploit Public-Facing Application",
+        )
+    ]
+    out = tmp_path / "report.html"
+    export_html(findings, {"name": "xss.pcap", "packets": 5, "duration": "00:01"}, str(out),
+                synthetic_notice="Synthetic capture", story_text="Story line 1")
+    html_text = out.read_text(encoding="utf-8")
+    assert "Summary of Alerts" in html_text
+    assert "Alerts Index" in html_text
+    assert "False Positive / Legitimate Context" in html_text
+    assert "Solution / Next Step" in html_text
+    assert "<script>alert(1)</script>" not in html_text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_text

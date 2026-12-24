@@ -12,7 +12,7 @@ import dataclasses
 from collections import defaultdict
 from typing import List
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from modules import Finding, aggregate_findings
 
@@ -77,7 +77,10 @@ def get_jinja_env():
     """Configures and returns the Jinja2 environment."""
     template_dir = os.path.join(os.path.dirname(__file__), "..", "templates")
     os.makedirs(template_dir, exist_ok=True)
-    return Environment(loader=FileSystemLoader(template_dir))
+    return Environment(
+        loader=FileSystemLoader(template_dir),
+        autoescape=lambda name: bool(name and name.endswith((".html", ".html.j2", ".xml"))),
+    )
 
 
 def export_markdown(findings: List[Finding], capture_info: dict, out_path: str, story_text: str = "", synthetic_notice: str = ""):
@@ -112,7 +115,7 @@ def export_markdown(findings: List[Finding], capture_info: dict, out_path: str, 
         f.write(content)
 
 
-def export_html(findings: List[Finding], capture_info: dict, out_path: str, synthetic_notice: str = ""):
+def export_html(findings: List[Finding], capture_info: dict, out_path: str, synthetic_notice: str = "", story_text: str = ""):
     env = get_jinja_env()
     try:
         template = env.get_template("report.html.j2")
@@ -124,19 +127,9 @@ def export_html(findings: List[Finding], capture_info: dict, out_path: str, synt
     content = template.render(
         findings=findings,
         capture=capture_info,
+        synthetic_notice=synthetic_notice,
+        story_text=story_text,
     )
-    if synthetic_notice:
-        import html as _html
-        banner = ("<div style=\"border:2px solid #b58900;padding:1em;margin:1em 0\">"
-                  "<pre>" + _html.escape(synthetic_notice) + "</pre></div>")
-        if "<body" in content:
-            head, sep, tail = content.partition(">")
-            # insert after the opening body tag, not the first tag overall
-            idx = content.lower().find("<body")
-            end = content.find(">", idx)
-            content = content[:end + 1] + banner + content[end + 1:]
-        else:
-            content = banner + content
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(content)
 
@@ -231,7 +224,7 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
 
     if "html" in fmt:
         path = f"{base_name}.html"
-        export_html(findings_to_export, capture_info, path, config.get("synthetic_notice", ""))
+        export_html(findings_to_export, capture_info, path, config.get("synthetic_notice", ""), story_text)
         print(f"[+] HTML report generated: {path}")
 
     if "json" in fmt:
