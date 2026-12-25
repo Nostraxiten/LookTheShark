@@ -106,3 +106,19 @@ def test_simplified_screen_does_not_print_full(tmp_path, monkeypatch,
     trimmed = (tmp_path / "reports" / "simple"
                / "simple-001.md").read_text(encoding="utf-8")
     assert "CAPTURE STORY" in trimmed
+
+
+def test_report_version_metadata_is_current(tmp_path):
+    import json
+    from modules.report_builder import export_json, export_markdown
+    from ui.banner import RELEASE, VERSION
+    assert VERSION == "7.14.10"
+    assert RELEASE == "LookTheShark 7.14.10"
+    jp = tmp_path / "r.json"; mp = tmp_path / "r.md"
+    export_json([], {"name": "x.pcap", "packets": 0}, str(jp))
+    export_markdown([], {"name": "x.pcap", "packets": 0, "duration": "0s"}, str(mp))
+    data = json.loads(jp.read_text())
+    assert data["metadata"]["version"] == VERSION
+    assert data["metadata"]["release"] == RELEASE
+    assert RELEASE in mp.read_text()
+    assert "v1.0" not in mp.read_text()

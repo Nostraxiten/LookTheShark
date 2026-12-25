@@ -1,4 +1,4 @@
-# Looktheshark
+# LookTheShark 7.14.10
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
@@ -15,13 +15,13 @@
 
 ## Overview
 
-**Looktheshark** translates network captures (.pcap, .pcapng, Bluetooth HCI/BLE captures, BlueZ hcidump `.cap` and btsnoop) into a readable story. It does not dump packets at you. It tells you which devices were on the network, what each one did, what does not add up, and what is worth looking at first, with the evidence next to every claim.
+**LookTheShark** translates network captures (.pcap, .pcapng, Bluetooth HCI/BLE captures, BlueZ hcidump `.cap` and btsnoop) into a readable story. It does not dump packets at you. It tells you which devices were on the network, what each one did, what does not add up, and what is worth looking at first, with the evidence next to every claim.
 
-The pcap can lie. Looktheshark does not: every finding carries its evidence, a confidence level, and the legitimate alternative when one exists. What it cannot translate, it counts and names. Nothing passes in silence.
+The pcap can lie. LookTheShark does not: every finding carries its evidence, a confidence level, and the legitimate alternative when one exists. What it cannot translate, it counts and names. Nothing passes in silence.
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-**Current release: LookTheShark 4.0.0 Electricity.** Major updates carry a name. Electricity is the low-volume release: a third blind-spot pass found eight attacks that stayed under hard thresholds in modules the previous passes had not touched, and each now degrades to a suspected finding with corroboration instead of silence. Injury remains underneath it as the blind-spot release, and Fenix as the corpus-trained release: Bluetooth at HCI and BLE level, and botnet/C2 shape detection that does not depend on TLS port 443 alone. Looktheshark is also the pioneer piece of a future security framework: the capture translator the rest can build around.
+**Current release: LookTheShark 7.14.10.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
 
 ## What you get
 
@@ -67,17 +67,17 @@ Parsers validate structure before claiming a protocol: a known port with broken 
 
 ### Extractable files
 
-When a capture carries files, Looktheshark says so and lists them numbered, with name, size and hash: executables first, images in the middle, text files last. Pick numbers interactively, or from the CLI with `--list-files` and `--extract-files 1,3` (or `all`). Extraction is safe: sanitised names, no executable bit, nothing is ever executed.
+When a capture carries files, LookTheShark says so and lists them numbered, with name, size and hash: executables first, images in the middle, text files last. Pick numbers interactively, or from the CLI with `--list-files` and `--extract-files 1,3` (or `all`). Extraction is safe: sanitised names, no executable bit, nothing is ever executed.
 
 ### Network attacks, honest confidence
 
-ARP spoofing, DNS spoofing and DHCP rogue are detected by pattern, each with confidence, evidence and the legitimate alternative (failover, migration, conflict). Fenix adds ARP storm/sweep detection, SQL Slammer by exact packet shape, and overlapping IP fragments (teardrop). Cleartext credentials are visible by default in your own labs; redaction is optional, never forced.
+ARP spoofing, DNS spoofing and DHCP rogue are detected by pattern, each with confidence, evidence and the legitimate alternative (failover, migration, conflict). The current release adds ARP storm/sweep detection, SQL Slammer by exact packet shape, and overlapping IP fragments (teardrop). Cleartext credentials are visible by default in your own labs; redaction is optional, never forced.
 
 Botnet and C2 shape detection is generic, not tied to one sample or one port: periodic small bursts over TCP on any port or UDP, with jitter tolerated through median and MAD instead of a rigid clock; possible C2 only when independent signals combine (unnamed destination, non-standard port, small near-fixed size, sustained bursts, opaque payload); several hosts beaconing to one destination with similar periods; one infected host combining fan-out, failed connections, DNS volume, beaconing, SMTP fan-out, readable IRC session commands, or HTTP with long encoded queries on non-standard ports. Periodicity alone is named `periodic_beacon`, never C2. HTTP structure outranks the port label, so an HTTP POST on TCP 6667 is HTTP, not IRC. Bluetooth findings name legacy PIN pairing, link key delivery at HCI, NoInputNoOutput Just Works pairing, ATT values visible at HCI, identity broadcast in advertising data, repeated L2CAP echo requests and malformed Bluetooth frames, without repeating PIN or link key values.
 
 ### Covert channels and decryption
 
-Looktheshark hunts what does not belong: anomalous readable text in rare protocols, constant identifiers among random ones, experimental options, orderable fragments, hex tokens decoded wherever they appear, DNS labels reassembled across identities, IP fragments reassembled forwards and backwards, header fields (IP ID, TTL, TCP window) and timing as channels.
+LookTheShark hunts what does not belong: anomalous readable text in rare protocols, constant identifiers among random ones, experimental options, orderable fragments, hex tokens decoded wherever they appear, DNS labels reassembled across identities, IP fragments reassembled forwards and backwards, header fields (IP ID, TTL, TCP window) and timing as channels.
 
 When the XOR key is inside the capture itself, it decrypts and shows the evidence. Without a key in the capture, the channel is counted as encrypted without a key. Nothing is invented.
 
@@ -96,7 +96,7 @@ FLAG CANDIDATES
 
 ### Synthetic capture detection
 
-Looktheshark scores how synthetic a capture looks (0-100) from independent signals with evidence: documentation IPs, laboratory DNS names, repeated initial sequence numbers, overly regular timing, uniform windows and TTLs, no background noise. Above the threshold it asks whether to audit it as if it were real; near-total suspicion with many independent signals audits automatically with the warning kept in the report. `--treat-as-real` skips the question. It is a heuristic with evidence, not proof: a laboratory capture can look real and a real one can look tidy.
+LookTheShark scores how synthetic a capture looks (0-100) from independent signals with evidence: documentation IPs, laboratory DNS names, repeated initial sequence numbers, overly regular timing, uniform windows and TTLs, no background noise. Above the threshold it asks whether to audit it as if it were real; near-total suspicion with many independent signals audits automatically with the warning kept in the report. `--treat-as-real` skips the question. It is a heuristic with evidence, not proof: a laboratory capture can look real and a real one can look tidy.
 
 ### Speed
 
@@ -113,7 +113,7 @@ cd LookTheShark
 The installer checks that Python 3 exists, warns if tshark is missing, creates the virtual environment, installs the requirements inside it, and prints:
 
 ```text
-Run Looktheshark to get started now.
+Run LookTheShark to get started now.
 ```
 
 By hand, if you prefer:
@@ -124,7 +124,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-tshark (Wireshark) is recommended for better precision and used as background evidence when present, but it is not required. Without it, Looktheshark runs in limited mode: the story, synthetic check, covert hunt, flag candidates, extractable files from the built-in engine and the full-data Markdown still run on the native reader and Scapy; tshark-backed modules are skipped with a clear notice, never silently.
+tshark (Wireshark) is recommended for better precision and used as background evidence when present, but it is not required. Without it, LookTheShark runs in limited mode: the story, synthetic check, covert hunt, flag candidates, extractable files from the built-in engine and the full-data Markdown still run on the native reader and Scapy; tshark-backed modules are skipped with a clear notice, never silently.
 
 ### Termux (Android)
 
@@ -225,13 +225,16 @@ LookTheShark/
 
 ## Offline reputation
 
-The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and Looktheshark loads them on the next run.
+The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and LookTheShark loads them on the next run.
 
 ## Changelog
 
-### LookTheShark 4.0.0 Electricity
+### LookTheShark 7.14.10
 
-Trained against synthetic fixtures in `tests/fixtures/electricity/`, generated by `tests/make_electricity_fixtures.py`. A third blind-spot pass aimed at the modules the Injury passes had not touched: STP, SMB lateral movement, rogue RA, Wi-Fi deauth, exfiltration and Kerberos all had single hard thresholds with no degraded path. Eight low-volume attacks produced no findings; Electricity suspects all eight with corroboration and honest confidence, and pins two already-detected cases, short-label slow DNS tunneling and stealthy ARP conflict, with regression tests.
+- Renumbered to semantic versioning and removed release codenames from the public surface.
+- Fixed stale report version metadata: Markdown, HTML fallback and JSON now use the current release instead of v1.0.
+
+Trained against synthetic fixtures in `tests/fixtures/electricity/`, generated by `tests/make_electricity_fixtures.py`. A third blind-spot pass aimed at the modules previous passes had not touched: STP, SMB lateral movement, rogue RA, Wi-Fi deauth, exfiltration and Kerberos all had single hard thresholds with no degraded path. Eight low-volume attacks produced no findings; The release suspects all eight with corroboration and honest confidence, and pins two already-detected cases, short-label slow DNS tunneling and stealthy ARP conflict, with regression tests.
 
 - Quiet STP root claim: sustained BPDUs claiming root with priority below the default 32768 and no topology-change flood degrade to suspected, since a configured root switch looks identical.
 - Encrypted SMB lateral movement: sustained SMB3 encrypted messages to port 445 with encrypted replies and no plaintext markers are suspected by shape only. PsExec is not claimed; encrypted file sharing, backup and deployment are the alternatives.
@@ -241,9 +244,9 @@ Trained against synthetic fixtures in `tests/fixtures/electricity/`, generated b
 - Low-volume Kerberos: three to four RC4 TGS or AS-REP messages and six to nine AS-REQ across distinct names degrade to suspected roasting or spraying instead of silence; legacy RC4 domains and broken logon clients are the alternatives.
 - Every new pattern carries a MITRE entry and a regression test, including floors that stay quiet without corroboration. Validated against the benign CTU-Normal-20 control for new false positives.
 
-### LookTheShark 3.5.0 Injury
+### Previous major release
 
-Trained against synthetic fixtures in `tests/fixtures/injury/` and public captures kept out of git: Wireshark Sample Captures for Wi-Fi and Kerberos, OTRF Mordor and PCAP-ATTACK samples for PsExec, WMI, Responder-style NTLM and Kerberos spraying, CIC-DDoS2019 subsets for SYN flood and DNS amplification, and a Malware Traffic Analysis Emotet infection. The previous release produced no findings on seven reproduced attacks in limited mode; Injury detects all seven with and without tshark.
+Trained against synthetic fixtures in `tests/fixtures/injury/` and public captures kept out of git: Wireshark Sample Captures for Wi-Fi and Kerberos, OTRF Mordor and PCAP-ATTACK samples for PsExec, WMI, Responder-style NTLM and Kerberos spraying, CIC-DDoS2019 subsets for SYN flood and DNS amplification, and a Malware Traffic Analysis Emotet infection. The previous release produced no findings on seven reproduced attacks in limited mode; The release detects all seven with and without tshark.
 
 - Attack detection in the native engine, so limited mode and Termux get it too: brute force against SSH, FTP, RDP, SMB, Telnet and database ports plus HTTP login and Kerberos password spraying; SYN, UDP and ICMP floods; reflection amplification and fragmented floods; IPv4 and IPv6 port scans; rogue Router Advertisements and NDP spoofing. IPv6 is read by the beaconing, portscan and exfiltration paths, not only IPv4.
 - Identity attacks: LLMNR, NBNS and mDNS poisoning by answer volume and distinct names; NTLM type 3 authentication named without repeating hashes; Kerberoasting and AS-REP roasting by RC4 ticket shape; SMB lateral movement from admin shares together with DCERPC svcctl, WMI or PsExec service evidence, so `lateral_movement_smb` is emitted; forged STP BPDUs emit `stp_attack`. Both patterns existed in the MITRE map before and were never produced.
@@ -254,7 +257,7 @@ Trained against synthetic fixtures in `tests/fixtures/injury/` and public captur
 - Second blind-spot pass, reproduced with fixtures before fixing: slow or jittered brute force below threshold and attempts inside one session degrade to suspicious instead of silence; FIN, NULL, XMAS and ACK stealth scans are named; low-rate SYN, UDP and ICMP bursts degrade only with half-open or many-source corroboration; ICMP data split into small encoded chunks is suspected by flow aggregate; targeted LLMNR, NBNS and mDNS poisoning needs at least two corroborating signals; periodic logins to an authentication service are no longer labeled C2 beaconing.
 - Every new pattern carries a MITRE entry and a regression test. Validated against the benign CTU-Normal-20 control for new false positives, and against tshark as ground truth on the public corpus.
 
-### LookTheShark 3.0.0 Fenix
+### Earlier major release
 
 Trained against public captures kept out of git: Wireshark Sample Captures for Bluetooth (`l2ping.cap`, `Bluetooth1.cap`, `tcpdumpBluetooth.pcap`) and the CTU Malware Capture Facility Neris botnet capture (323,154 packets). The previous release failed on hcidump, counted HCI H4 without translating it, and missed the botnet beacons because beacon detection only looked at TLS payloads to port 443 with a rigid clock.
 
@@ -264,11 +267,11 @@ Trained against public captures kept out of git: Wireshark Sample Captures for B
 - `--deep` beaconing heuristics now use median/MAD jitter tolerance and cover TCP payload bursts and UDP, not only SYN timing.
 - MITRE mapping added for `periodic_beacon`, `c2_beacon`, `botnet_beacon`, `botnet_host`, `smtp_spam_fanout`, `irc_c2` and the Bluetooth patterns.
 - Senior corpus pass with tshark as ground truth, captures kept out of git: Cobalt Strike and Hancitor infection, NetSupport RAT ClickFix post-infection traffic, a benign CTU normal-traffic control, a 90+ protocol zoo pcapng, and over-the-air BLE LE Audio broadcast, unicast and periodic advertising with responses. Fixes from that pass: DNS spoofing now keys answers by qtype and requires disjoint answers from at least two responder MACs, so A plus AAAA answers and CDN rotation from one resolver no longer read as spoofing; cleartext HTTP on TCP 443 is named HTTP and counts as an independent C2 signal when it beacons, while opaque TLS on 443 stays periodic only; IEEE 802.3br mPacket linktype 274 in multi-interface pcapng is unwrapped to its inner Ethernet frame, with fragments and verify or respond mPackets named instead of failing the whole capture; BLE extended and periodic advertising is parsed with AdvA, AuxPtr, SyncInfo, BIGInfo and PAwR response correlation, so BIS and AUX_SYNC_IND are named and broadcast devices appear in the simplified view; multicast routing hellos no longer read as fleet botnet beacons, and the covert XOR hunt runs under a work budget with a fast XOR so a 52,243-packet protocol zoo finishes in seconds instead of minutes; high-jitter beacons up to MAD/median 0.30 now degrade to periodic only when at least three independent signals support them, validated against the benign CTU-Normal-20 control with no new findings.
-- Banner version fixed: the terminal now shows LookTheShark 3.0.0 Fenix instead of the stale 1.0.0.
+- Banner version fixed: the terminal shows the current release instead of a stale version.
 
-### 2.3.0 Fénix
+### Earlier corpus-trained release
 
-Major updates carry a name; Fénix is the first named one. It was trained blind against 62 public captures (enterprise, attacks, mail, web, VoIP, industrial and IoT traffic): run the capture, read the story, fix the generic cause, keep the corpus out of git.
+It was trained blind against 62 public captures (enterprise, attacks, mail, web, VoIP, industrial and IoT traffic): run the capture, read the story, fix the generic cause, keep the corpus out of git.
 
 - Segmented interface in all three modes: super tech and legacy always show eight numbered parts (verdict, devices to watch, story, hunt, coverage, technical modules, findings, extractable files); simplified shows six numbered subsections and still lists 100% with no cuts. Super tech now prints findings too.
 - New detections: ARP storm/sweep, SQL Slammer by exact packet shape, and overlapping IP fragments (teardrop).
@@ -277,7 +280,7 @@ Major updates carry a name; Fénix is the first named one. It was trained blind 
 - False positives removed with real traffic: SMB magic after the NetBIOS header and encrypted SMB3 are valid (1,720 false `malformed` in the corpus down to 0); confirmed-flow continuations are no longer malformed; ISP hostnames are not DNS exfiltration; known service ports and common web tokens are not covert identifiers; encrypted SSH is not judged by length; giant mail bodies are trimmed on screen with 100% kept in the full-data Markdown.
 - Honest limit kept: Bluetooth/HCI captures are not read yet and fail with a clear error instead of invented output.
 
-Looktheshark is the pioneer of a future security framework: first the translator that makes captures readable with evidence, then the pieces that build on that story.
+LookTheShark is the pioneer of a future security framework: first the translator that makes captures readable with evidence, then the pieces that build on that story.
 
 ## Tests
 

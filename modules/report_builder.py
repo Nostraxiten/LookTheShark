@@ -15,6 +15,7 @@ from typing import List
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from modules import Finding, aggregate_findings
+from ui.banner import RELEASE, VERSION
 
 
 MODULE_NUM  = 13
@@ -90,7 +91,7 @@ def export_markdown(findings: List[Finding], capture_info: dict, out_path: str, 
     except Exception:
         # Fallback if template is missing
         with open(out_path, "w", encoding="utf-8") as f:
-            f.write(f"# LookingTheShark Report\n\n**Capture**: {capture_info.get('name')}\n\n")
+            f.write(f"# {RELEASE} Report\n\n**Capture**: {capture_info.get('name')}\n\n")
             if synthetic_notice:
                 f.write("> **" + synthetic_notice.replace("\n", "\n> ") + "\n\n")
             for fd in findings:
@@ -105,6 +106,8 @@ def export_markdown(findings: List[Finding], capture_info: dict, out_path: str, 
     content = template.render(
         findings=findings,
         capture=capture_info,
+        release=RELEASE,
+        version=VERSION,
     )
     if synthetic_notice:
         content = ("> **" + synthetic_notice.replace("\n", "\n> ")
@@ -121,12 +124,14 @@ def export_html(findings: List[Finding], capture_info: dict, out_path: str, synt
         template = env.get_template("report.html.j2")
     except Exception:
         with open(out_path, "w", encoding="utf-8") as f:
-            f.write(f"<html><body><h1>LookingTheShark Report</h1><p>Capture: {capture_info.get('name')}</p></body></html>")
+            f.write(f"<html><body><h1>{RELEASE} Report</h1><p>Capture: {capture_info.get('name')}</p></body></html>")
         return
 
     content = template.render(
         findings=findings,
         capture=capture_info,
+        release=RELEASE,
+        version=VERSION,
         synthetic_notice=synthetic_notice,
         story_text=story_text,
     )
@@ -137,8 +142,9 @@ def export_html(findings: List[Finding], capture_info: dict, out_path: str, synt
 def export_json(findings: List[Finding], capture_info: dict, out_path: str):
     data = {
         "metadata": {
-            "tool": "LookingTheShark",
-            "version": "1.0",
+            "tool": "LookTheShark",
+            "version": VERSION,
+            "release": RELEASE,
             "capture_file": capture_info.get("name", ""),
             "packets": capture_info.get("packets", 0),
         },
