@@ -344,8 +344,18 @@
             font-size: 12px;
             margin-top: 28px;
         }
+        .empty-state {
+            display: none;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 18px;
+            color: var(--text-muted);
+            margin-bottom: 14px;
+        }
+        .copy-btn { margin-bottom: 8px; }
         @media print {
-            .toolbar { display: none; }
+            .toolbar, .copy-btn { display: none !important; }
             body { background: #ffffff; }
             details.alert-card { break-inside: avoid; }
         }
@@ -464,9 +474,11 @@
             </div>
         </section>
 
+        <div class="empty-state" id="alerts-empty">No alerts match the current filter.</div>
+
         <section id="alerts-detail">
             {% for f in findings %}
-            <details class="alert-card sev-{{ f.severity }}" id="alert-{{ loop.index }}" data-risk="{{ f.severity }}" open>
+            <details class="alert-card sev-{{ f.severity }}" id="alert-{{ loop.index }}" data-risk="{{ f.severity }}"{% if f.severity in ("critical", "high") %} open{% endif %}>
                 <summary>
                     <div class="alert-summary-left">
                         <span class="risk-badge risk-{{ f.severity }}">{{ f.severity }}</span>
@@ -489,7 +501,7 @@
                         {% if f.evidence %}
                         <tr>
                             <th>Evidence</th>
-                            <td><pre class="evidence-box">{{ f.evidence }}</pre></td>
+                            <td><button type="button" class="filter-btn copy-btn" data-copy-target="evidence-{{ loop.index }}">Copy evidence</button><pre class="evidence-box" id="evidence-{{ loop.index }}">{{ f.evidence }}</pre></td>
                         </tr>
                         {% endif %}
                         {% if f.timestamp %}
@@ -567,13 +579,20 @@
             var cards = Array.prototype.slice.call(document.querySelectorAll("details.alert-card"));
             var buttons = Array.prototype.slice.call(document.querySelectorAll(".filter-btn[data-risk]"));
 
+            var emptyState = document.getElementById("alerts-empty");
             function applyFilters() {
                 var q = (searchInput && searchInput.value ? searchInput.value : "").trim().toLowerCase();
+                var visible = 0;
                 cards.forEach(function (card) {
                     var riskOk = activeRisk === "all" || card.getAttribute("data-risk") === activeRisk;
                     var textOk = !q || card.textContent.toLowerCase().indexOf(q) !== -1;
-                    card.style.display = (riskOk && textOk) ? "" : "none";
+                    var show = riskOk && textOk;
+                    card.style.display = show ? "" : "none";
+                    if (show) { visible++; }
                 });
+                if (emptyState) {
+                    emptyState.style.display = (cards.length && !visible) ? "block" : "none";
+                }
             }
 
             buttons.forEach(function (btn) {
@@ -588,6 +607,29 @@
             if (searchInput) {
                 searchInput.addEventListener("input", applyFilters);
             }
+
+            document.querySelectorAll(".copy-btn").forEach(function (btn) {
+                btn.addEventListener("click", function () {
+                    var target = document.getElementById(btn.getAttribute("data-copy-target"));
+                    if (!target) { return; }
+                    var done = function () { btn.textContent = "Copied"; };
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        navigator.clipboard.writeText(target.textContent).then(done, done);
+                    } else {
+                        var ta = document.createElement("textarea");
+                        ta.value = target.textContent;
+                        document.body.appendChild(ta);
+                        ta.select();
+                        try { document.execCommand("copy"); } catch (e) {}
+                        document.body.removeChild(ta);
+                        done();
+                    }
+                });
+            });
+
+            window.addEventListener("beforeprint", function () {
+                document.querySelectorAll("details").forEach(function (d) { d.open = true; });
+            });
 
             var expandBtn = document.getElementById("expand-all");
             var collapseBtn = document.getElementById("collapse-all");
