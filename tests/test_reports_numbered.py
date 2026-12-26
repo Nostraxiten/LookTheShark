@@ -112,8 +112,8 @@ def test_report_version_metadata_is_current(tmp_path):
     import json
     from modules.report_builder import export_json, export_markdown
     from ui.banner import RELEASE, VERSION
-    assert VERSION == "7.14.12"
-    assert RELEASE == "LookTheShark 7.14.12"
+    assert VERSION == "7.15.0"
+    assert RELEASE == "LookTheShark 7.15.0"
     jp = tmp_path / "r.json"; mp = tmp_path / "r.md"
     export_json([], {"name": "x.pcap", "packets": 0}, str(jp))
     export_markdown([], {"name": "x.pcap", "packets": 0, "duration": "0s"}, str(mp))

@@ -1,4 +1,4 @@
-# LookTheShark 7.14.12
+# LookTheShark 7.15.0
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
@@ -21,7 +21,7 @@ The pcap can lie. LookTheShark does not: every finding carries its evidence, a c
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-**Current release: LookTheShark 7.14.12.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
+**Current release: LookTheShark 7.15.0.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
 
 ## What you get
 
@@ -229,8 +229,9 @@ The `reputation_offline` module reads plain-text IOC lists from `data/reputation
 
 ## Changelog
 
-### LookTheShark 7.14.12
+### LookTheShark 7.15.0
 
+- VPN session reconstruction: WireGuard, OpenVPN (UDP/TCP), IKEv1/v2 and ESP/AH (including NAT-T) are identified by structure, including on non-standard ports, with handshake state, per-direction volume, keepalives/rekeys, ESP sequence health, fragmentation, and possible DNS/cleartext leaks beside an active tunnel.
 - Renumbered to semantic versioning and removed release codenames from the public surface.
 - Fixed stale report version metadata: Markdown, HTML fallback and JSON now use the current release instead of v1.0.
 

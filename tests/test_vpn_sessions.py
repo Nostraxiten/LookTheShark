@@ -1,0 +1,179 @@
+import random
+import struct
+
+from modules.frames import Frame
+from modules.vpn import analyze_frames
+
+
+def frame(src, dst, payload, sport=40000, dport=51820, proto="udp",
+          when=1000.0, ip_proto=None):
+    f = Frame()
+    f.time, f.length = when, len(payload) + 42
+    f.ip_src, f.ip_dst = src, dst
+    f.payload, f.payload_len = payload, len(payload)
+    if proto == "udp":
+        f.udp_sport, f.udp_dport = sport, dport
+        f.ip_proto = 17
+    elif proto == "tcp":
+        f.tcp_sport, f.tcp_dport = sport, dport
+        f.ip_proto = 6
+    else:
+        f.ip_proto = ip_proto
+    return f
+
+
+def wg(kind, sender=0x11111111, receiver=0x22222222, size=None):
+    sizes = {1: 148, 2: 92, 3: 64, 4: 48}
+    data = bytearray(sizes.get(kind, size or 48))
+    data[0] = kind
+    if kind == 1:
+        struct.pack_into("<I", data, 4, sender)
+    elif kind == 2:
+        struct.pack_into("<II", data, 4, sender, receiver)
+    else:
+        struct.pack_into("<I", data, 4, receiver)
+    return bytes(data)
+
+
+def test_wireguard_complete_offport_keepalive_and_leak():
+    frames = [
+        frame("192.168.1.5", "203.0.113.9", wg(1), dport=9999, when=1000),
+        frame("203.0.113.9", "192.168.1.5", wg(2), sport=9999,
+              dport=40000, when=1001),
+        frame("192.168.1.5", "203.0.113.9", wg(4), dport=9999, when=1002),
+        frame("192.168.1.5", "203.0.113.9",
+              wg(4)[:32], dport=9999, when=1027),
+    ]
+    dns = frame("192.168.1.5", "8.8.8.8", b"\x00" * 29, dport=53,
+                when=1010)
+    dns.dns_qr = 0
+    result = analyze_frames(frames + [dns])
+    patterns = [f.pattern for f in result["findings"]]
+    assert "vpn_session" in patterns
+    assert "vpn_dns_leak" in patterns
+    assert "vpn_handshake_incomplete" not in patterns
+    assert result["sessions"][0].keepalives == 1
+    assert "non-standard port" in result["lines"][1]
+
+
+def test_wireguard_incomplete_handshake():
+    result = analyze_frames([
+        frame("192.168.1.5", "203.0.113.9", wg(1), when=1000)])
+    assert any(f.pattern == "vpn_handshake_incomplete"
+               for f in result["findings"])
+
+
+def ovpn(opcode, key=0):
+    data = bytearray(14 if opcode in (1, 2, 7, 8, 10) else 41)
+    data[0] = (opcode << 3) | key
+    data[1:9] = b"\x01" * 8          # session id
+    data[9] = 0                       # ack array length
+    return bytes(data)
+
+
+def test_openvpn_udp_hard_reset_and_data_offport():
+    frames = [
+        frame("192.168.1.5", "203.0.113.9", ovpn(7), dport=8443,
+              when=1000),
+        frame("203.0.113.9", "192.168.1.5", ovpn(8), sport=8443,
+              dport=40000, when=1001),
+        frame("192.168.1.5", "203.0.113.9", ovpn(9), dport=8443,
+              when=1002),
+    ]
+    result = analyze_frames(frames)
+    assert result["sessions"][0].proto == "OpenVPN"
+    assert result["sessions"][0].data_packets == 1
+
+
+def test_openvpn_tcp_length_prefixed():
+    payload = ovpn(7)
+    framed = struct.pack(">H", len(payload)) + payload
+    result = analyze_frames([
+        frame("192.168.1.5", "203.0.113.9", framed, dport=443,
+              proto="tcp", when=1000)])
+    assert result["sessions"][0].proto == "OpenVPN"
+    assert result["sessions"][0].transport == "TCP"
+
+
+def ike(exchange=34, spi_r=0, version=0x20):
+    data = bytearray(48)
+    struct.pack_into(">QQ", data, 0, 0xAABBCCDD, spi_r)
+    data[16], data[17], data[18] = 33, version, exchange
+    data[19] = 0x08 if not spi_r else 0x20
+    struct.pack_into(">I", data, 24, len(data))
+    return bytes(data)
+
+
+def test_ikev2_and_nat_t_esp():
+    esp = struct.pack(">II", 0x1234, 7) + b"\x02" * 24
+    frames = [
+        frame("192.168.1.5", "203.0.113.9", ike(), dport=500, when=1000),
+        frame("203.0.113.9", "192.168.1.5", ike(spi_r=0x99), sport=500,
+              dport=40000, when=1001),
+        frame("192.168.1.5", "203.0.113.9",
+              esp, dport=4500, when=1002),
+    ]
+    result = analyze_frames(frames)
+    protos = {s.proto for s in result["sessions"]}
+    assert protos == {"IKE/IPsec", "IPsec ESP"}
+
+
+def test_esp_replay_and_gap_and_ah():
+    frames = []
+    for i, seq in enumerate([1, 2, 2, 5]):
+        frames.append(frame(
+            "192.168.1.5", "203.0.113.9",
+            struct.pack(">II", 0x55, seq) + b"\x03" * 24,
+            proto="ip", ip_proto=50, when=1000 + i))
+    ah = bytes([4, 1, 0, 0]) + struct.pack(">II", 0x66, 1) + b"\x04" * 12
+    frames.append(frame("203.0.113.9", "192.168.1.5", ah, proto="ip",
+                        ip_proto=51, when=1010))
+    result = analyze_frames(frames)
+    assert any(f.pattern == "esp_sequence_anomaly"
+               for f in result["findings"])
+    assert {s.proto for s in result["sessions"]} == {
+        "IPsec ESP", "IPsec AH"}
+
+
+def test_random_payloads_no_false_positive():
+    rng = random.Random(42)
+    frames = [
+        frame("192.168.1.5", "203.0.113.9",
+              bytes(rng.randrange(256) for _ in range(rng.choice(
+                  [48, 64, 92, 148, 200]))),
+              dport=rng.choice([9999, 8443, 51820, 1194, 500]),
+              when=1000 + i)
+        for i in range(500)]
+    assert analyze_frames(frames)["sessions"] == []
+
+
+def test_openvpn_tls_auth_hard_reset():
+    # opcode + session(8) + HMAC(20) + replay id(8) + acklen + pkt id(4)
+    client = bytearray(42); client[0] = 7 << 3; client[37] = 0
+    server = bytearray(54); server[0] = 8 << 3; server[37] = 1
+    frames = [frame("192.168.1.5", "203.0.113.9", bytes(client),
+                    dport=1194, when=1000),
+              frame("203.0.113.9", "192.168.1.5", bytes(server),
+                    sport=1194, dport=40000, when=1001)]
+    result = analyze_frames(frames)
+    assert result["sessions"][0].proto == "OpenVPN"
+    assert result["sessions"][0].hard_resets == 2
+
+
+def test_dns_and_dtls_not_openvpn():
+    dns = bytearray(29); dns[0] = 0x08  # opcode 1 if misread
+    f1 = frame("192.168.1.5", "8.8.8.8", bytes(dns), dport=53, when=1000)
+    dtls = bytes([22, 0xFE, 0xFD]) + b"\x00" * 100
+    f2 = frame("192.168.1.5", "203.0.113.9", dtls, dport=1194, when=1001)
+    assert analyze_frames([f1, f2])["sessions"] == []
+
+
+def test_nat_t_ike_marker_and_bare_esp():
+    esp = struct.pack(">II", 0x1234, 7) + b"\x02" * 24
+    frames = [
+        frame("192.168.1.5", "203.0.113.9", b"\x00" * 4 + ike(spi_r=0x99),
+              dport=4500, when=1000),
+        frame("192.168.1.5", "203.0.113.9", esp, dport=4500, when=1001),
+    ]
+    protos = {s.proto for s in analyze_frames(frames)["sessions"]}
+    assert protos == {"IKE/IPsec", "IPsec ESP"}
