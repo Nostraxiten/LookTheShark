@@ -1602,6 +1602,11 @@ def analyze_packets_detailed(packets, synthetic_suspect=False, decrypt_cfg=None)
             findings.append(_df)
     except Exception:
         pass
+    try:
+        from modules.reputation_offline import analyze_frames_reputation as _rep_frames_analyze
+        findings.extend(_rep_frames_analyze(all_frames))
+    except Exception:
+        pass
     decrypted_items = []
     try:
         from modules.decryptor import decrypt_tls_sessions, try_auto_decrypt

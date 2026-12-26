@@ -14,6 +14,9 @@ Always update **all** version locations together in the same turn:
    - Top title (`# LookTheShark <version>`)
    - `**Current release: LookTheShark <version>.**`
    - New changelog entry `### LookTheShark <version>` at the top of `## Changelog` describing what changed.
+3. Version-pinned tests:
+   - `tests/test_bluetooth_botnet.py` (`test_release_name_is_exact`)
+   - `tests/test_reports_numbered.py` (`test_report_version_metadata_is_current`)
 
 ## Temporary Test PCAPs
 

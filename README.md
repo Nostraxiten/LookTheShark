@@ -1,4 +1,4 @@
-# LookTheShark 7.17.0
+# LookTheShark 7.18.0
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
@@ -21,7 +21,7 @@ The pcap can lie. LookTheShark does not: every finding carries its evidence, a c
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-**Current release: LookTheShark 7.17.0.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
+**Current release: LookTheShark 7.18.0.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
 
 ## What you get
 
@@ -228,6 +228,10 @@ LookTheShark/
 The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and LookTheShark loads them on the next run.
 
 ## Changelog
+
+### LookTheShark 7.18.0
+
+- **Offline Reputation overhaul (`modules/reputation_offline.py`, `modules/story.py`)**: supports CIDR subnets (including Spamhaus DROP `;` notes), AlienVault `#`-delimited entries, hosts-file format (`0.0.0.0 domain`), CSV/TSV feeds (e.g. URLhaus), URLs and defanged IOCs (`hxxp://`, `[.]`), and parent-domain/subdomain matching (`c2.evil.example` matches `evil.example`). Extracts DNS answer IPs (`dns.a`/`dns.aaaa`), matches private/doc IPs explicitly listed in local feeds (fixing the old `README.md` example drop), adds feed-file/note/hit-count/peer attribution in a Rich table, reports unreadable feed errors instead of swallowing them, supports configurable `reputation_feeds_dir` / `force_reload`, and adds native `Frame` support (`analyze_frames_reputation`) wired into `story.py` for limited mode.
 
 ### LookTheShark 7.17.0
 
