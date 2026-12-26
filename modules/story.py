@@ -20,7 +20,8 @@ MODULE_ID = "story"
 MODULE_NAME = "Story"
 
 CLEARTEXT_PORTS = {21: "FTP", 23: "Telnet", 25: "SMTP", 80: "HTTP",
-                   110: "POP3", 143: "IMAP", 9100: "Printing"}
+                   110: "POP3", 143: "IMAP", 587: "SMTP", 2525: "SMTP",
+                   9100: "Printing"}
 PRINTER_HINTS = ("impresora", "printer", "hp-", "epson", "canon", "brother")
 RASPBERRY_OUIS = ("b8:27:eb", "dc:a6:32", "e4:5f:01", "28:cd:c1", "d8:3a:dd")
 
@@ -160,22 +161,24 @@ def _decode_dns_payload(labels):
     return "", ""
 
 
-def analyze(pcap_path, synthetic_suspect=False):
+def analyze(pcap_path, synthetic_suspect=False, decrypt_cfg=None):
     """Returns (story_text, findings, devices, mails). Raises on unreadable capture."""
     from modules.capture import read_once
     return analyze_packets(read_once(pcap_path).packets,
-                           synthetic_suspect=synthetic_suspect)
+                           synthetic_suspect=synthetic_suspect,
+                           decrypt_cfg=decrypt_cfg)
 
 
-def analyze_packets(packets, synthetic_suspect=False):
+def analyze_packets(packets, synthetic_suspect=False, decrypt_cfg=None):
     """Story over an already-read packet list (shared single read)."""
     result = analyze_packets_detailed(packets,
-                                      synthetic_suspect=synthetic_suspect)
+                                      synthetic_suspect=synthetic_suspect,
+                                      decrypt_cfg=decrypt_cfg)
     return (result["story_text"], result["findings"],
             result["devices"], result["mails"])
 
 
-def analyze_packets_detailed(packets, synthetic_suspect=False):
+def analyze_packets_detailed(packets, synthetic_suspect=False, decrypt_cfg=None):
     """Story plus the untrimmed full text for the giant Markdown.
 
     The normal story aggregates above the threshold of 10 and says
@@ -721,29 +724,30 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         server_text = _clean(_decode(b"".join(s["data"] for s in server_segments)))
 
         if proto == "SMTP":
-            for token in re.findall(r"(?im)^AUTH PLAIN[ \t]+(\S+)",
-                                    client_text):
-                try:
-                    parts = base64.b64decode(token).split(b"\x00")
-                    if len(parts) >= 3:
-                        plain_credentials.append((
-                            "SMTP", parts[-2].decode("utf-8", "replace"),
-                            parts[-1].decode("utf-8", "replace"),
-                            client_ip, server_ip))
-                except Exception:
-                    pass
-            mail = _parse_mail_stream(client_text)
+            from modules.smtp_analysis import analyze_smtp_stream
+            client_raw = b"".join(s["data"] for s in client_segments)
+            server_raw = b"".join(s["data"] for s in server_segments)
+            smtp_res = analyze_smtp_stream(
+                client_raw, server_raw, client_ip, server_ip,
+                when=when, port=service_port)
+            for mech, user, pw in smtp_res["credentials"]:
+                plain_credentials.append(
+                    (mech, user, pw, client_ip, server_ip))
+            findings.extend(smtp_res["findings"])
+            mail = smtp_res["mail"]
             mail.update({"time": when, "client_ip": client_ip, "client_mac": client_mac,
                          "server_ip": server_ip})
             if mail["ehlo"] and not dev.name:
                 dev.names.setdefault(mail["ehlo"], "SMTP EHLO")
+            if smtp_res["starttls_upgraded"]:
+                dev.add_action(when, f"upgraded SMTP session to STARTTLS with {server_ip}:{service_port}")
             if mail["from"] or mail["to"] or mail["subject"] or mail["body"]:
                 mail["proto"] = "SMTP"
                 mails.append(mail)
                 dev.add_action(when, f"sends an SMTP email to {server_ip}: "
                                f"from {mail['from'] or '?'} to {', '.join(mail['to']) or '?'}, "
                                f"subject \"{mail['subject']}\"")
-            else:
+            elif not smtp_res["credentials"] and not smtp_res["starttls_upgraded"]:
                 smtp_noise[client_mac] += 1
         elif proto == "FTP":
             users = re.findall(r"(?m)^USER[ \t]+(\S+)", client_text)
@@ -1580,12 +1584,72 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                           "actions": []}
     findings.extend(attacks_result["findings"])
     attack_events.extend(attacks_result["attack_events"])
+    if decrypt_cfg is None:
+        from modules.decryptor import load_config as _load_dec_cfg
+        decrypt_cfg = _load_dec_cfg(auto_decrypt=True)
     try:
         from modules.vpn import analyze_frames as _vpn_analyze
-        vpn_result = _vpn_analyze(all_frames)
+        vpn_result = _vpn_analyze(all_frames, decrypt_cfg=decrypt_cfg)
     except Exception:
         vpn_result = {"findings": [], "lines": [], "sessions": []}
     findings.extend(vpn_result["findings"])
+    try:
+        from modules.dns_analysis import analyze_frames_dns as _dns_frames_analyze
+        existing_dns_spoof = {f.pattern for f in findings if f.pattern == "dns_spoofing"}
+        for _df in _dns_frames_analyze(all_frames):
+            if _df.pattern == "dns_spoofing" and existing_dns_spoof:
+                continue
+            findings.append(_df)
+    except Exception:
+        pass
+    decrypted_items = []
+    try:
+        from modules.decryptor import decrypt_tls_sessions, try_auto_decrypt
+        tls_dec = decrypt_tls_sessions(all_frames, decrypt_cfg)
+        for sess in tls_dec:
+            joined = b"".join(pt for _, pt in sess["chunks"])
+            preview = joined.decode("utf-8", "replace").strip().replace("\r", "")[:160]
+            decrypted_items.append({
+                "scope": f"{sess['client']} <-> {sess['server']}",
+                "method": f"{sess['cipher']} via {sess['key_source']}",
+                "preview": preview,
+            })
+            findings.append(Finding(
+                title=f"TLS session decrypted ({sess['cipher']}): {sess['client']} <-> {sess['server']}",
+                description=f"Decrypted using {sess['key_source']}. Preview: {preview}",
+                severity="info", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"{sess['client']} <-> {sess['server']} ({sess['key_source']})",
+                pattern="tls_decrypted",
+            ))
+        seen_dec = set()
+        for fr in all_frames:
+            if not fr.payload or len(fr.payload) < 8:
+                continue
+            res = try_auto_decrypt(fr.payload, decrypt_cfg)
+            if not res:
+                continue
+            pt_text = res["plaintext"].decode("utf-8", "replace").strip()
+            src = fr.ip_src or fr.ip6_src or "?"
+            dst = fr.ip_dst or fr.ip6_dst or "?"
+            dkey = (src, dst, res["method"], pt_text[:60])
+            if dkey in seen_dec:
+                continue
+            seen_dec.add(dkey)
+            decrypted_items.append({
+                "scope": f"{src} -> {dst}",
+                "method": f"{res['method']} (key={res['key']})",
+                "preview": pt_text[:160],
+            })
+            findings.append(Finding(
+                title=f"Payload decrypted ({res['method']}): {src} -> {dst}",
+                description=f"Decrypted with key '{res['key']}': {pt_text[:160]}",
+                severity="medium", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"{src} -> {dst} {res['method']} key={res['key']}",
+                pattern="payload_decrypted",
+                timestamp=_ts(fr.time),
+            ))
+    except Exception:
+        pass
     for _sess in vpn_result["sessions"]:
         _cov = coverage.setdefault(
             _sess.proto, [0, "encrypted", set(), set()])
@@ -2010,6 +2074,14 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
                          "full-data Markdown")
         lines.append("")
 
+    if decrypted_items:
+        lines.append("DECRYPTED TRAFFIC & PAYLOADS")
+        for item in decrypted_items[:15]:
+            lines.append(f"  {item['scope']} [{item['method']}]: {item['preview']}")
+        if len(decrypted_items) > 15:
+            lines.append(f"  ... and {len(decrypted_items) - 15} more decrypted items")
+        lines.append("")
+
     if coverage:
         lines.append("PROTOCOL COVERAGE")
         lines.append("Known protocol families confirmed by payload, "
@@ -2118,6 +2190,12 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
             if item.get("decrypted"):
                 full.append(f"    Decrypted verbatim: {item['decrypted']}")
         full.append("")
+    if decrypted_items:
+        full.append("DECRYPTED TRAFFIC & PAYLOADS (all)")
+        for item in decrypted_items:
+            full.append(f"  {item['scope']} [{item['method']}]: {item['preview']}")
+        full.append("")
+
     if coverage:
         full.append("PROTOCOL COVERAGE (all examples)")
         for proto, (count, status, examples, macs) in sorted(
@@ -2135,7 +2213,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
     return {"story_text": story_text, "full_text": full_text,
             "findings": findings, "devices": devices, "mails": mails,
             "coverage": coverage, "untranslated": untranslated,
-            "anomalies": anomalies, "covert": covert}
+            "anomalies": anomalies, "covert": covert,
+            "decrypted": decrypted_items}
 
 
 def run(pcap_path, config, console):
@@ -2145,7 +2224,8 @@ def run(pcap_path, config, console):
         result = analyze_packets_detailed(
             read_once(pcap_path).packets,
             synthetic_suspect=bool(
-                (config.get("synthetic_assessment") or {}).get("suspect")))
+                (config.get("synthetic_assessment") or {}).get("suspect")),
+            decrypt_cfg=config.get("decrypt_cfg"))
         story_text, findings = result["story_text"], result["findings"]
     except Exception as e:
         console.print(f"  [bold red][FAIL] Story engine could not read the capture: {e}[/]")
@@ -2153,9 +2233,6 @@ def run(pcap_path, config, console):
         return []
     config["story_text"] = story_text
     config["story_full_text"] = result["full_text"]
-    from ui.presentation import render_story, display_width
-    for line in render_story(story_text,
-                             config.get("presentation", "new"),
-                             display_width(console)):
-        console.print("  " + line.replace("[", "(").replace("]", ")") if line else "")
+    from ui.presentation import print_story
+    print_story(console, story_text, config.get("presentation", "new"))
     return findings

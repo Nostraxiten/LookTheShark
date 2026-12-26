@@ -497,7 +497,9 @@ def analyze_frames_tls(frames):
                 stream += payload[next_seq - seq:]
                 next_seq = seq + len(payload)
         when = chunks[0][0]
-        for msg_type, body in _handshakes(stream):
+        tls_start = stream.find(b"\x16\x03")
+        hs_stream = bytes(stream[tls_start:]) if tls_start != -1 else bytes(stream)
+        for msg_type, body in _handshakes(hs_stream):
             if msg_type == 1:
                 parsed = _parse_client_hello(body)
                 if parsed:
@@ -537,11 +539,115 @@ def analyze_frames_tls(frames):
             "certificates": certificates}
 
 
+_OBSOLETE_TLS_VERSIONS = {0x0300: "SSLv3", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1"}
+_WEAK_TLS_CIPHERS = {
+    0x0000: ("TLS_NULL_WITH_NULL_NULL", "high", "No encryption (NULL)"),
+    0x0001: ("TLS_RSA_WITH_NULL_MD5", "high", "No encryption (NULL) + MD5"),
+    0x0002: ("TLS_RSA_WITH_NULL_SHA", "high", "No encryption (NULL)"),
+    0x0003: ("TLS_RSA_EXPORT_WITH_RC4_40_MD5", "high", "EXPORT 40-bit RC4"),
+    0x0004: ("TLS_RSA_WITH_RC4_128_MD5", "high", "Broken RC4 + MD5"),
+    0x0005: ("TLS_RSA_WITH_RC4_128_SHA", "high", "Broken RC4"),
+    0x0009: ("TLS_RSA_WITH_DES_CBC_SHA", "high", "Broken 56-bit DES"),
+    0x000A: ("TLS_RSA_WITH_3DES_EDE_CBC_SHA", "medium", "Legacy 3DES (Sweet32) + non-PFS RSA"),
+    0x002F: ("TLS_RSA_WITH_AES_128_CBC_SHA", "low", "Non-PFS RSA key exchange + CBC-SHA1"),
+    0x0035: ("TLS_RSA_WITH_AES_256_CBC_SHA", "low", "Non-PFS RSA key exchange + CBC-SHA1"),
+    0x003C: ("TLS_RSA_WITH_AES_128_CBC_SHA256", "low", "Non-PFS RSA key exchange"),
+    0x009C: ("TLS_RSA_WITH_AES_128_GCM_SHA256", "low", "Non-PFS RSA key exchange"),
+    0x009D: ("TLS_RSA_WITH_AES_256_GCM_SHA384", "low", "Non-PFS RSA key exchange"),
+    0xC011: ("TLS_ECDHE_RSA_WITH_RC4_128_SHA", "high", "Broken RC4"),
+    0xC012: ("TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA", "medium", "Legacy 3DES (Sweet32)"),
+}
+
+
+def _audit_ssh_frames(frames):
+    findings = []
+    seen = set()
+    for f in frames:
+        if f.tcp_sport < 0 or not f.payload:
+            continue
+        p = f.payload
+        src = f.ip_src or f.ip6_src or ""
+        dst = f.ip_dst or f.ip6_dst or ""
+        if p.startswith(b"SSH-1.") and (src, dst, "ssh1") not in seen:
+            seen.add((src, dst, "ssh1"))
+            findings.append(Finding(
+                title=f"Obsolete SSH-1.x protocol: {src} -> {dst}",
+                description=f"SSH-1.x banner ({p.splitlines()[0][:40].decode('utf-8', 'replace')}) has known cryptographic breaks.",
+                severity="high", confidence=Confidence.HIGH, module=MODULE_ID,
+                evidence=f"{src} -> {dst} SSH-1.x",
+                pattern="ssh_obsolete_version",
+            ))
+        # SSH binary packet: uint32 pkt_len, byte pad_len, byte msg_type (20 = KEXINIT)
+        if len(p) > 26 and p[5] == 20 and (22 in (f.tcp_sport, f.tcp_dport) or p[6:22]):
+            pkt_len = int.from_bytes(p[:4], "big")
+            if 20 < pkt_len <= len(p) and p[5] == 20:
+                pos = 22
+                lists = []
+                for _ in range(10):
+                    if pos + 4 > len(p):
+                        break
+                    nl = int.from_bytes(p[pos:pos + 4], "big")
+                    pos += 4
+                    if pos + nl > len(p):
+                        break
+                    lists.append(p[pos:pos + nl].decode("ascii", "replace"))
+                    pos += nl
+                if len(lists) >= 7:
+                    weak = []
+                    for alg in lists[0].split(","):
+                        if "group1-sha1" in alg or "sha1" in alg and "ecdh" not in alg:
+                            weak.append(f"kex:{alg}")
+                    for alg in lists[2].split(","):
+                        if "arcfour" in alg or "3des" in alg or alg.endswith("-cbc"):
+                            weak.append(f"enc:{alg}")
+                    for alg in lists[4].split(","):
+                        if "hmac-md5" in alg or alg == "hmac-sha1":
+                            weak.append(f"mac:{alg}")
+                    if weak and (src, dst, "kex") not in seen:
+                        seen.add((src, dst, "kex"))
+                        findings.append(Finding(
+                            title=f"Weak SSH algorithms offered: {src} -> {dst}",
+                            description=f"SSH_MSG_KEXINIT includes weak/legacy algorithms: {', '.join(weak[:8])}.",
+                            severity="medium", confidence=Confidence.HIGH, module=MODULE_ID,
+                            evidence=f"{src} -> {dst} ({', '.join(weak[:4])})",
+                            pattern="ssh_weak_crypto",
+                        ))
+    return findings
+
+
 def tls_findings(frames):
     data = analyze_frames_tls(frames)
     findings = []
     sni_by_server = _defaultdict(set)
     seen_obsolete = set()
+    for srv in data["servers"]:
+        ver = srv["version"]
+        if ver in _OBSOLETE_TLS_VERSIONS:
+            vname = _OBSOLETE_TLS_VERSIONS[ver]
+            key = (srv["src"], srv["dst"], srv["port"], vname)
+            if key not in seen_obsolete:
+                seen_obsolete.add(key)
+                findings.append(Finding(
+                    title=f"Obsolete TLS version negotiated ({vname}): {srv['src']}:{srv['port']}",
+                    description=f"Server {srv['src']}:{srv['port']} negotiated {vname} with {srv['dst']}.",
+                    severity="medium", confidence=Confidence.HIGH, module=MODULE_ID,
+                    evidence=f"{srv['src']}:{srv['port']} -> {srv['dst']} {vname}",
+                    pattern="tls_downgrade",
+                ))
+        c_info = _WEAK_TLS_CIPHERS.get(srv["cipher"])
+        if c_info:
+            cname, sev, reason = c_info
+            key = (srv["src"], srv["dst"], srv["port"], cname)
+            if key not in seen_obsolete:
+                seen_obsolete.add(key)
+                findings.append(Finding(
+                    title=f"Weak/non-PFS TLS cipher negotiated ({cname}): {srv['src']}:{srv['port']}",
+                    description=f"Server {srv['src']}:{srv['port']} selected {cname} ({reason}).",
+                    severity=sev, confidence=Confidence.HIGH, module=MODULE_ID,
+                    evidence=f"{srv['src']}:{srv['port']} -> {srv['dst']} {cname}",
+                    pattern="tls_weak_cipher",
+                ))
+    findings.extend(_audit_ssh_frames(frames))
     for client in data["clients"]:
         if client["sni"]:
             sni_by_server[(client["dst"], client["port"])].add(

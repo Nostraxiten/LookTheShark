@@ -119,6 +119,7 @@ _FIELDS = [
     ("frame.len", "frame", "len"),
     ("eth.src", "eth", "src"), ("eth.dst", "eth", "dst"),
     ("ip.src", "ip", "src"), ("ip.dst", "ip", "dst"),
+    ("ipv6.src", "ipv6", "src"), ("ipv6.dst", "ipv6", "dst"),
     ("ip.ttl", "ip", "ttl"), ("ip.len", "ip", "len"),
     ("ip.proto", "ip", "proto"),
     ("tcp.srcport", "tcp", "srcport"), ("tcp.dstport", "tcp", "dstport"),
@@ -132,6 +133,10 @@ _FIELDS = [
     ("udp.payload", "udp", "payload"),
     ("dns.qry.name", "dns", "qry_name"), ("dns.qry.type", "dns", "qry_type"),
     ("dns.flags.response", "dns", "flags_response"),
+    ("dns.flags.rcode", "dns", "flags_rcode"),
+    ("dns.a", "dns", "a"), ("dns.aaaa", "dns", "aaaa"),
+    ("dns.cname", "dns", "cname"), ("dns.txt", "dns", "txt"),
+    ("dns.resp.ttl", "dns", "resp_ttl"), ("dns.id", "dns", "id"),
     ("http.host", "http", "host"), ("http.request.uri", "http", "request_uri"),
     ("http.request.full_uri", "http", "request_full_uri"),
     ("http.user_agent", "http", "user_agent"),
@@ -161,7 +166,8 @@ class _Layer:
                  "flags", "window_size_value", "payload", "options",
                  "options_mss", "options_wscale", "options_sack_perm",
                  "options_timestamp", "qry_name", "qry_type",
-                 "flags_response", "host", "request_uri", "request_full_uri",
+                 "flags_response", "flags_rcode", "a", "aaaa", "cname",
+                 "txt", "resp_ttl", "host", "request_uri", "request_full_uri",
                  "user_agent", "authorization", "file_data", "request_method",
                  "request_command", "request_arg", "command_line",
                  "req_parameter", "request_parameter", "data", "handshake_extensions_server_name",
@@ -172,7 +178,7 @@ class _Layer:
 
 class _TsharkPacket:
     __slots__ = ("sniff_timestamp", "sniff_time", "highest_layer", "_protocols",
-                 "frame", "eth", "ip", "tcp", "udp", "dns", "http", "ftp",
+                 "frame", "eth", "ip", "ipv6", "tcp", "udp", "dns", "http", "ftp",
                  "smtp", "pop", "telnet", "tls", "dhcp", "arp", "bootp",
                  "urlencoded_form")
 
@@ -184,7 +190,7 @@ class _TsharkPacket:
 
 
 # Layers whose mere presence modules test with hasattr().
-_PRESENCE_LAYERS = {"arp", "bootp", "dhcp", "dns", "ftp", "http", "ip",
+_PRESENCE_LAYERS = {"arp", "bootp", "dhcp", "dns", "ftp", "http", "ip", "ipv6",
                     "pop", "smtp", "tcp", "telnet", "tls", "udp",
                     "urlencoded-form"}
 

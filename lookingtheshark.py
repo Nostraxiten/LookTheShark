@@ -53,7 +53,8 @@ from ui.menu import (prompt_file, select_modules, prompt_export_format,
                      prompt_presentation, MENU_ITEMS)
 from ui.presentation import (normalize_presentation, render_story,
                              render_findings, render_files, part_banner,
-                             display_width)
+                             display_width, print_story, print_findings,
+                             print_files)
 
 # ── Import modules ────────────────────────────────────
 from modules import (
@@ -121,7 +122,7 @@ def _quiet_console() -> Console:
     """A console that swallows output: simplified mode runs the full
     scan for the report file, but the screen shows only the simple
     version, never the technical modules vomiting findings."""
-    return Console(file=io.StringIO(), width=120)
+    return Console(file=io.StringIO(), width=120, theme=SHARK_THEME)
 
 
 def load_json(filepath: str, console: Console) -> dict:
@@ -168,15 +169,17 @@ def run_analysis(
                     shared.packets,
                     synthetic_suspect=bool(
                         (config.get("synthetic_assessment") or {})
-                        .get("suspect")))
+                        .get("suspect")),
+                    decrypt_cfg=config.get("decrypt_cfg"))
                 story_text, story_findings = result["story_text"], result["findings"]
                 config["story_text"] = story_text
                 config["story_full_text"] = result["full_text"]
-                for line in render_story(
-                        story_text,
-                        config.get("presentation", "new"),
-                        display_width(console)):
-                    progress.print("  " + line.replace("[", "\\[") if line else "")
+                print_story(
+                    console,
+                    story_text,
+                    config.get("presentation", "new"),
+                    printer=progress.print,
+                )
             except Exception as e:
                 config["story_error"] = str(e); story_findings = []
         else:
@@ -214,13 +217,12 @@ def run_analysis(
             config["findings_raw"] = raw_findings() or list(all_findings)
             if normalize_presentation(
                     config.get("presentation", "new")) != "simplified":
-                for line in render_findings(
-                        aggregate_findings(all_findings),
-                        config.get("presentation", "new"),
-                        display_width(console)):
-                    progress.print(
-                        "  " + line.replace("[", "\\[")
-                        if line else "")
+                print_findings(
+                    console,
+                    aggregate_findings(all_findings),
+                    config.get("presentation", "new"),
+                    printer=progress.print,
+                )
             return all_findings, capture_info
 
         duration = "Unknown"
@@ -278,12 +280,12 @@ def run_analysis(
         config["findings_raw"] = raw_findings() or list(all_findings)
         if normalize_presentation(
                 config.get("presentation", "new")) != "simplified":
-            for line in render_findings(
-                all_findings, config.get("presentation", "new"),
-                                        display_width(console)):
-                progress.print(
-                    "  " + line.replace("[", "\\[")
-                    if line else "")
+            print_findings(
+                console,
+                all_findings,
+                config.get("presentation", "new"),
+                printer=progress.print,
+            )
         # MITRE Mapping at the end
         if "mitre" in selected_modules or config.get("mitre_mode"):
             mitre_task = progress.add_task("[cyan]Mapping MITRE ATT&CK...", total=None, status="")
@@ -373,14 +375,14 @@ def main():
     parser.add_argument("--extract-dir", default="looktheshark_extracted",
                         help="Folder for extracted files (nothing is executed)")
     parser.add_argument("--presentation",
-                        choices=["new", "legacy", "simplified"],
+                        choices=["new", "expert", "legacy", "normal",
+                                 "simplified", "simple"],
                         default=None,
-                        help="How to present the analysis: new (super "
-                             "tech, everything; default), legacy "
+                        help="How to present the analysis: new/expert (super "
+                             "tech, everything; default), legacy/normal "
                              "(ordered sections, less noise) or "
-                             "simplified (for users/teachers; this "
-                             "version gives few, simplified data). "
-                             "Interactive mode asks before the scan")
+                             "simplified/simple (plain-language summary with "
+                             "tables). Interactive mode asks before the scan")
     parser.add_argument("--hyper-html", action="store_true",
                         help="Also generate the hyper HTML (100%% of the "
                              "data, repeats included, every packet); "
@@ -389,6 +391,16 @@ def main():
                         help="Do not generate the full-data Markdown "
                              "(100%% of the data, repeats included); "
                              "it is generated by default")
+    parser.add_argument("--keylog", metavar="FILE",
+                        help="NSS SSLKEYLOGFILE for TLS 1.2/1.3 decryption")
+    parser.add_argument("--rsa-key", metavar="PEM",
+                        help="RSA private key (PEM) for non-PFS TLS 1.2 decryption")
+    parser.add_argument("--esp-sa", metavar="SPEC_OR_FILE",
+                        help="IPsec ESP SA (spi:algo:key_hex[:icv_len] or file)")
+    parser.add_argument("--keys", metavar="JSON",
+                        help="JSON keyfile for symmetric/VPN/ESP decryption")
+    parser.add_argument("--no-auto-decrypt", action="store_true",
+                        help="Disable automatic weak-cipher/encoding decryption")
 
     args = parser.parse_args()
 
@@ -406,6 +418,15 @@ def main():
         with open(args.whitelist_ips, "r") as f:
             whitelist = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
+    from modules.decryptor import load_config as _load_decrypt_config
+    decrypt_cfg = _load_decrypt_config(
+        keylog=args.keylog,
+        rsa_key=args.rsa_key,
+        esp_sa=args.esp_sa,
+        keys_file=args.keys,
+        auto_decrypt=not args.no_auto_decrypt,
+    )
+
     config = {
         "deep_mode": args.deep,
         "mitre_mode": args.mitre,
@@ -419,6 +440,7 @@ def main():
         "full_report": not args.no_full_report,
         "hyper_html": args.hyper_html,
         "presentation": normalize_presentation(args.presentation),
+        "decrypt_cfg": decrypt_cfg,
     }
     reset_raw_findings()
 
@@ -522,12 +544,11 @@ def main():
     _simplified = normalize_presentation(
         config.get("presentation", "new")) == "simplified"
     if (files and not _simplified) or args.list_files:
-        console.print(SEPARATOR)
-        for line in render_files(
-                modules.extractable.format_list(files),
-                "new" if args.list_files else config.get("presentation", "new"),
-                display_width(console)):
-            console.print("  " + line.replace("[", "\\["))
+        print_files(
+            console,
+            modules.extractable.format_list(files),
+            "new" if args.list_files else config.get("presentation", "new"),
+        )
     selection = args.extract_files
     if files and selection is None and not _simplified and \
             console.is_terminal and sys.stdin.isatty():

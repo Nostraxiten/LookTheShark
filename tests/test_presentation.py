@@ -209,3 +209,39 @@ def test_wally_both_presentations_same_truth():
     # Short lines, except single unbreakable tokens (flags, URLs).
     assert all(len(line) <= 62 or len(line.split()) <= 2
                for line in legacy)
+
+
+def test_presentation_aliases_and_rich_console_renderers():
+    import io
+    from rich.console import Console
+    from ui.presentation import print_story, print_findings, print_files
+
+    assert normalize_presentation("simple") == "simplified"
+    assert normalize_presentation("normal") == "legacy"
+    assert normalize_presentation("expert") == "new"
+
+    finding = Finding(
+        title="ARP spoofing", description="Gateway claimed by 2 MACs",
+        severity="high", confidence=Confidence.HIGH, module="story",
+        evidence="172.18.0.1 x2164", pattern="arp_spoofing")
+
+    for mode in ("simplified", "legacy", "new"):
+        buf = io.StringIO()
+        con = Console(file=buf, width=100, force_terminal=False, no_color=True)
+        print_story(con, STORY, mode)
+        print_findings(con, [finding], mode)
+        print_files(con, "1. plan.txt (10 bytes)", mode)
+        out = buf.getvalue()
+        if mode == "simplified":
+            assert "SIMPLIFIED VIEW" in out
+            assert "IMPRESORA-02" in out
+            assert "CAPTURE STORY" not in out
+            assert "PART 7/8" not in out
+        else:
+            # Brackets must NEVER be mangled into parentheses
+            assert "[08:38:00 UTC]" in out
+            assert "[DANGEROUS]" in out
+            assert "PART 7/8" in out
+            assert "PART 8/8" in out
+            assert "ARP spoofing" in out
+            assert "1. plan.txt" in out

@@ -156,8 +156,9 @@ def collect(packets):
                           segments[0][3], segments[0][6])
                 found.append(_entry(name, data, "FTP", src, dst, mac))
         # Mail attachments
-        if 25 in ports:
-            client_segs = [s for s in segments if s[4] == 25]
+        smtp_port = next((p for p in (25, 587, 2525) if p in ports), None)
+        if smtp_port is not None:
+            client_segs = [s for s in segments if s[4] == smtp_port]
             client = b"".join(s[5] for s in client_segs)
             data_m = re.search(rb"\r?\nDATA\r?\n(.*?)(?:\r?\n\.\r?\n|\Z)", client, re.S | re.I)
             if data_m and client_segs:

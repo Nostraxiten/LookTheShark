@@ -40,7 +40,8 @@ class Frame:
         "udp_sport", "udp_dport",
         "arp_op", "arp_hwsrc", "arp_psrc", "arp_hwdst", "arp_pdst",
         "icmp_type", "icmp_id", "icmp_seq", "option_values", "dhcp_opts", "dhcp_xid",
-        "dns_id", "dns_qr", "dns_qname", "dns_qtype", "dns_answers", "options",
+        "dns_id", "dns_qr", "dns_qname", "dns_qtype", "dns_answers",
+        "dns_rcode", "dns_aa", "dns_tc", "dns_ttls", "options",
         "ip_frag_offset", "ip_frag_more", "ip_payload",
         "bt_protocol", "bt_detail", "bt_addr", "bt_peer", "bt_name",
         "bt_handle", "bt_cid", "bt_psm", "bt_opcode", "bt_event",
@@ -84,6 +85,10 @@ class Frame:
         self.dns_qname = ""
         self.dns_qtype = -1
         self.dns_answers = ()
+        self.dns_rcode = -1
+        self.dns_aa = False
+        self.dns_tc = False
+        self.dns_ttls = ()
         self.options = ()  # (kind, value) rare-option evidence for covert hunt
         self.ip_frag_offset = 0   # byte offset when IP-fragmented
         self.ip_frag_more = False  # MF flag / more fragments follow
@@ -131,27 +136,46 @@ def _dns_name(data, offset):
     labels = []
     jumped = False
     end = offset
-    seen = 0
-    while offset < len(data) and seen < 128:
-        seen += 1
+    visited = set()
+    data_len = len(data)
+    while 0 <= offset < data_len and offset not in visited and len(visited) < 128:
+        visited.add(offset)
         length = data[offset]
         if length == 0:
             if not jumped:
                 end = offset + 1
             break
         if length & 0xC0 == 0xC0:
-            if offset + 1 >= len(data):
+            if offset + 1 >= data_len:
                 break
             pointer = ((length & 0x3F) << 8) | data[offset + 1]
             if not jumped:
                 end = offset + 2
             jumped = True
+            if pointer >= data_len:
+                break
             offset = pointer
             continue
         offset += 1
+        if offset + length > data_len:
+            break
         labels.append(data[offset:offset + length].decode("utf-8", "replace"))
         offset += length
     return ".".join(labels), end
+
+
+def _dns_txt(rdata):
+    """Decode DNS TXT character-strings (length-prefixed chunks)."""
+    out = []
+    pos = 0
+    while pos < len(rdata):
+        slen = rdata[pos]
+        pos += 1
+        if pos + slen > len(rdata):
+            break
+        out.append(rdata[pos:pos + slen].decode("utf-8", "replace"))
+        pos += slen
+    return "".join(out)
 
 
 def _parse_dns(frame, data):
@@ -159,6 +183,9 @@ def _parse_dns(frame, data):
         return
     frame.dns_id, flags, qdcount, ancount = struct.unpack_from(">HHHH", data, 0)
     frame.dns_qr = 1 if flags & 0x8000 else 0
+    frame.dns_aa = bool(flags & 0x0400)
+    frame.dns_tc = bool(flags & 0x0200)
+    frame.dns_rcode = flags & 0x000F
     offset = 12
     qname = ""
     for _ in range(qdcount):
@@ -170,25 +197,36 @@ def _parse_dns(frame, data):
             break
     frame.dns_qname = qname
     answers = []
+    ttls = []
     for _ in range(ancount):
         if offset >= len(data):
             break
         _name, offset = _dns_name(data, offset)
         if offset + 10 > len(data):
             break
-        rtype, _rclass, _ttl, rdlen = struct.unpack_from(">HHIH", data, offset)
+        rtype, _rclass, ttl, rdlen = struct.unpack_from(">HHIH", data, offset)
         offset += 10
+        if offset + rdlen > len(data):
+            break
         rdata = data[offset:offset + rdlen]
+        ttls.append(ttl)
         if rtype == 1 and rdlen == 4:
             answers.append(str(ipaddress.IPv4Address(rdata)))
         elif rtype == 28 and rdlen == 16:
             answers.append(str(ipaddress.IPv6Address(rdata)))
         elif rtype in (2, 5, 12):
             answers.append(_dns_name(data, offset)[0])
+        elif rtype == 15 and rdlen > 2:  # MX
+            answers.append(_dns_name(data, offset + 2)[0])
+        elif rtype == 16 and rdata:  # TXT
+            txt = _dns_txt(rdata)
+            if txt:
+                answers.append(txt)
         elif rdata:
             answers.append(rdata.hex())
         offset += rdlen
     frame.dns_answers = tuple(sorted(answers))
+    frame.dns_ttls = tuple(ttls)
 
 
 def _parse_dhcp(frame, data):

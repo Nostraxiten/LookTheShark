@@ -1,4 +1,4 @@
-# LookTheShark 7.16.3
+# LookTheShark 7.17.0
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
@@ -21,7 +21,7 @@ The pcap can lie. LookTheShark does not: every finding carries its evidence, a c
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-**Current release: LookTheShark 7.16.3.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
+**Current release: LookTheShark 7.17.0.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
 
 ## What you get
 
@@ -228,6 +228,16 @@ LookTheShark/
 The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and LookTheShark loads them on the next run.
 
 ## Changelog
+
+### LookTheShark 7.17.0
+
+- **Unified decryption engine (`modules/decryptor.py`)**: automatic zero-key decoding/cracking for `Hex`, `Base64`, `ROT13`/Caesar, single-byte XOR, and repeating-key XOR (frequency analysis); native Python key-material decryption via `--keylog` / `SSLKEYLOGFILE` (TLS 1.2 & TLS 1.3 AES-GCM / ChaCha20-Poly1305), `--rsa-key` (TLS 1.2 non-PFS RSA), `--esp-sa` (IPsec ESP), and `--keys` JSON (`RC4`, pure-Python `DES`, `3DES`, `AES-ECB/CBC/CTR/GCM`, `ChaCha20`, `XOR`), plus `--no-auto-decrypt`.
+- **SMTP overhaul (`modules/smtp_analysis.py`)**: ports `25`, `587`, and `2525`; `STARTTLS` transition handling (no false malformed alerts on post-`STARTTLS` TLS records, detects rejected upgrades); `AUTH PLAIN`, `AUTH LOGIN`, and `AUTH CRAM-MD5` decoding; `VRFY`/`EXPN` enumeration; `535` brute-force detection; MIME `base64`/`quoted-printable` body decoding; and attachment extraction on `587`/`2525`.
+- **VPN crypto audit & ESP decryption (`modules/vpn.py`)**: IKEv1 Aggressive Mode and IKEv1/v2 weak SA proposal audit (`DES`, `3DES`, `MD5`, `SHA1`, `DH-1/2/5`), `PPTP` (TCP/1723) and unencrypted `L2TPv2` (UDP/1701) detection, OpenVPN `cipher none` detection, and native IPsec ESP decryption when an SA is provided.
+- **Native TLS/SSH crypto audit (`modules/tls_analysis.py`)**: detects `SSLv3`/`TLS 1.0`/`TLS 1.1`, weak/non-PFS cipher suites (`NULL`, `EXPORT`, `RC4`, `DES`, `3DES`, `TLS_RSA_WITH_*`), `STARTTLS`-wrapped handshakes, `SSH-1.x`, and weak `SSH_MSG_KEXINIT` algorithms.
+- **DNS engine overhaul (`modules/dns_analysis.py`, `modules/frames.py`, `modules/capture.py`)**: fixed `_dns_name()` pointer-cycle and truncation edge cases; added native `rcode`/`AA`/`TC`/`TTL`/`TXT`/`MX` parsing; added IPv6 DNS support in both native and `tshark` modes; added `two-part TLD` awareness (`.co.uk`, `.com.es`, etc.), algorithmic label checks, `NXDOMAIN` bursts, subdomain-cardinality tunneling, `NULL`/`TXT`/`ANY` abuse, Fast-Flux DNS, RFC1918-only DNS rebinding (preventing RFC5737/RFC3849 false positives in Python 3.11+), and responder-aware spoofing detection. Verified end-to-end with `tshark` 5.0.1.
+- **Terminal presentation upgrade (`ui/presentation.py`, `modules/story.py`, `lookingtheshark.py`)**: Rich tables, panels, and section rules across `simple` (`simplified`), `normal` (`legacy`), and `expert` (`new`) modes; fixed bracket mangling (`[` -> `(`) in `story.run()`; fixed duplicate `DECRYPTED TRAFFIC & PAYLOADS` appending in `story.py`; wired `decrypt_cfg` into the main `shared_capture` CLI path; and fixed `_quiet_console()` missing `SHARK_THEME` in `simple` mode.
+- **Multi-cipher test corpus (`tests/make_crypto_pcaps.py`, `tests/test_crypto_smtp_vpn.py`)**: generates 6 PCAPs + keyfiles covering SMTP/STARTTLS, weak encodings/XOR, RC4/DES/AES, TLS 1.0/1.2 RSA, TLS 1.3 GCM/ChaCha20, and VPN/ESP protocols.
 
 ### LookTheShark 7.16.3
 

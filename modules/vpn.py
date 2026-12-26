@@ -197,10 +197,13 @@ def classify_ike(data):
     # IKEv2 flags: response 0x20, version 0x10, initiator 0x08.
     if version == 0x20 and data[19] & ~0x38:
         return None
-    return {"proto": "IKE/IPsec", "version": 1 if version == 0x10 else 2,
+    ver_num = 1 if version == 0x10 else 2
+    weak_algos, strong_algos = _audit_ike_proposals(data, ver_num)
+    return {"proto": "IKE/IPsec", "version": ver_num,
             "exchange": exchange, "spi_initiator": spi_i,
             "spi_responder": spi_r, "next_payload": data[16],
-            "message_id": struct.unpack_from(">I", data, 20)[0]}
+            "message_id": struct.unpack_from(">I", data, 20)[0],
+            "weak_algos": weak_algos, "strong_algos": strong_algos}
 
 
 def classify_esp(data):
@@ -224,6 +227,153 @@ def classify_ah(data):
             "next_header": data[0]}
 
 
+def classify_pptp(data):
+    """PPTP control channel (RFC 2637) on TCP 1723."""
+    if len(data) < 12:
+        return None
+    length, msg_type = struct.unpack_from(">HH", data, 0)
+    cookie, ctrl_type = struct.unpack_from(">IH", data, 4)
+    if cookie != 0x1A2B3C4D or msg_type not in (1, 2):
+        return None
+    if length < 12 or length > len(data):
+        return None
+    return {"proto": "PPTP", "ctrl_type": ctrl_type,
+            "kind": f"ctrl-{ctrl_type}"}
+
+
+def classify_l2tp(data):
+    """L2TPv2 (RFC 2661) on UDP 1701."""
+    if len(data) < 6:
+        return None
+    flags = struct.unpack_from(">H", data, 0)[0]
+    version = flags & 0x000F
+    if version != 2:
+        return None
+    t_bit = bool(flags & 0x8000)
+    l_bit = bool(flags & 0x4000)
+    s_bit = bool(flags & 0x0800)
+    off = 2
+    if l_bit:
+        if off + 2 > len(data):
+            return None
+        length = struct.unpack_from(">H", data, off)[0]
+        if length < 6 or length > len(data):
+            return None
+        off += 2
+    if off + 4 > len(data):
+        return None
+    tunnel_id, session_id = struct.unpack_from(">HH", data, off)
+    if tunnel_id == 0 and not t_bit:
+        return None
+    return {"proto": "L2TP", "control": t_bit, "tunnel_id": tunnel_id,
+            "session_id": session_id,
+            "kind": "control" if t_bit else "data"}
+
+
+_IKEV1_WEAK_ENC = {1: "DES-CBC", 2: "IDEA-CBC", 3: "Blowfish-CBC",
+                   4: "RC5", 5: "3DES-CBC"}
+_IKEV1_STRONG_ENC = {7: "AES-CBC"}
+_IKEV1_WEAK_HASH = {1: "MD5", 2: "SHA1"}
+_IKEV1_WEAK_DH = {1: "DH-1(768b)", 2: "DH-2(1024b)", 5: "DH-5(1536b)"}
+
+_IKEV2_WEAK_ENC = {2: "DES", 3: "3DES", 11: "NULL"}
+_IKEV2_STRONG_ENC = {12: "AES-CBC", 20: "AES-GCM-16", 28: "ChaCha20-Poly1305"}
+_IKEV2_WEAK_INTEG = {1: "HMAC-MD5-96", 2: "HMAC-SHA1-96"}
+_IKEV2_WEAK_DH = {1: "DH-1(768b)", 2: "DH-2(1024b)", 5: "DH-5(1536b)"}
+
+
+def _audit_ike_proposals(data, version):
+    """Best-effort parse of IKEv1/IKEv2 SA payload for weak algorithms."""
+    weak, strong = [], []
+    if len(data) < 32:
+        return weak, strong
+    next_p = data[16]
+    pos = 28
+    # Walk generic payloads until SA (1 in v1, 33 in v2) or end
+    for _ in range(16):
+        if next_p == 0 or pos + 4 > len(data):
+            break
+        np = data[pos]
+        plen = struct.unpack_from(">H", data, pos + 2)[0]
+        if plen < 4 or pos + plen > len(data):
+            break
+        body = data[pos + 4:pos + plen]
+        if version == 1 and next_p == 1 and len(body) >= 12:
+            # IKEv1 SA: DOI(4) + Situation(4) + Proposal(next_p, res, len, ...)
+            p_pos = 8
+            while p_pos + 8 <= len(body):
+                p_np = body[p_pos]
+                p_len = struct.unpack_from(">H", body, p_pos + 2)[0]
+                if p_len < 8 or p_pos + p_len > len(body):
+                    break
+                spi_sz = body[p_pos + 6]
+                t_pos = p_pos + 8 + spi_sz
+                while t_pos + 8 <= p_pos + p_len:
+                    t_np = body[t_pos]
+                    t_len = struct.unpack_from(">H", body, t_pos + 2)[0]
+                    if t_len < 8 or t_pos + t_len > p_pos + p_len:
+                        break
+                    a_pos = t_pos + 8
+                    while a_pos + 4 <= t_pos + t_len:
+                        af_type = struct.unpack_from(">H", body, a_pos)[0]
+                        is_tv = bool(af_type & 0x8000)
+                        atype = af_type & 0x7FFF
+                        val = struct.unpack_from(">H", body, a_pos + 2)[0]
+                        if is_tv:
+                            if atype == 1:
+                                if val in _IKEV1_WEAK_ENC:
+                                    weak.append(_IKEV1_WEAK_ENC[val])
+                                elif val in _IKEV1_STRONG_ENC:
+                                    strong.append(_IKEV1_STRONG_ENC[val])
+                            elif atype == 2 and val in _IKEV1_WEAK_HASH:
+                                weak.append(_IKEV1_WEAK_HASH[val])
+                            elif atype == 4 and val in _IKEV1_WEAK_DH:
+                                weak.append(_IKEV1_WEAK_DH[val])
+                            a_pos += 4
+                        else:
+                            a_pos += 4 + val
+                    if t_np == 0:
+                        break
+                    t_pos += t_len
+                if p_np == 0:
+                    break
+                p_pos += p_len
+        elif version == 2 and next_p == 33:
+            p_pos = 0
+            while p_pos + 8 <= len(body):
+                p_last = body[p_pos]
+                p_len = struct.unpack_from(">H", body, p_pos + 2)[0]
+                if p_len < 8 or p_pos + p_len > len(body):
+                    break
+                spi_sz = body[p_pos + 6]
+                t_pos = p_pos + 8 + spi_sz
+                while t_pos + 8 <= p_pos + p_len:
+                    t_last = body[t_pos]
+                    t_len = struct.unpack_from(">H", body, t_pos + 2)[0]
+                    if t_len < 8 or t_pos + t_len > p_pos + p_len:
+                        break
+                    ttype = body[t_pos + 4]
+                    tid = struct.unpack_from(">H", body, t_pos + 6)[0]
+                    if ttype == 1:
+                        if tid in _IKEV2_WEAK_ENC:
+                            weak.append(_IKEV2_WEAK_ENC[tid])
+                        elif tid in _IKEV2_STRONG_ENC:
+                            strong.append(_IKEV2_STRONG_ENC[tid])
+                    elif ttype == 3 and tid in _IKEV2_WEAK_INTEG:
+                        weak.append(_IKEV2_WEAK_INTEG[tid])
+                    elif ttype == 4 and tid in _IKEV2_WEAK_DH:
+                        weak.append(_IKEV2_WEAK_DH[tid])
+                    if t_last == 0:
+                        break
+                    t_pos += t_len
+                if p_last == 0:
+                    break
+                p_pos += p_len
+        next_p = np
+        pos += plen
+    return sorted(set(weak)), sorted(set(strong))
+
+
 class _Session:
     def __init__(self, proto, a, b, transport):
         self.proto, self.a, self.b = proto, a, b
@@ -245,6 +395,11 @@ class _Session:
         self.session_ids = set()
         self.hard_reset_ids = defaultdict(set)
         self.protections = set()
+        self.weak_algos = set()
+        self.strong_algos = set()
+        self.ike_aggressive = False
+        self.unencrypted_ovpn = False
+        self.decrypted_inner = []
 
     def add(self, f, info, nbytes=None):
         src = (_src(f), f.udp_sport if f.udp_sport >= 0 else f.tcp_sport)
@@ -293,8 +448,27 @@ class _Session:
                                info["spi_responder"]))
             if info["exchange"] in (34, 2, 4):
                 self.handshake_init += 1
+            if info["version"] == 1 and info["exchange"] == 4:
+                self.ike_aggressive = True
             if info["spi_responder"]:
                 self.handshake_response += 1
+            self.weak_algos.update(info.get("weak_algos", ()))
+            self.strong_algos.update(info.get("strong_algos", ()))
+        elif self.proto == "PPTP":
+            if info.get("ctrl_type") in (1, 7):
+                self.handshake_init += 1
+            elif info.get("ctrl_type") in (2, 8):
+                self.handshake_response += 1
+            self.control += 1
+        elif self.proto == "L2TP":
+            if info.get("control"):
+                self.control += 1
+            else:
+                self.data_packets += 1
+        if self.proto == "OpenVPN" and info.get("unencrypted_inner"):
+            self.unencrypted_ovpn = True
+        if info.get("decrypted_inner"):
+            self.decrypted_inner.append(info["decrypted_inner"])
         if "spi" in info:
             self.esp_seq[(_src(f), info["spi"])].append(info["sequence"])
             self.data_packets += 1
@@ -386,7 +560,26 @@ def _openvpn_tcp_records(frames):
     return accepted, consumed
 
 
-def analyze_frames(frames):
+def _openvpn_looks_unencrypted(data, info):
+    """Detect OpenVPN data packets carrying raw IPv4/IPv6 (cipher none)."""
+    if info.get("opcode") == 6:
+        inner = data[1:]
+    elif info.get("opcode") == 9 and len(data) > 4:
+        inner = data[4:]
+    else:
+        return False
+    if len(inner) >= 20 and (inner[0] >> 4) == 4 and (inner[0] & 0x0F) >= 5:
+        tot = struct.unpack_from(">H", inner, 2)[0]
+        if 20 <= tot <= len(inner):
+            return True
+    if len(inner) >= 40 and (inner[0] >> 4) == 6:
+        plen = struct.unpack_from(">H", inner, 4)[0]
+        if 40 + plen <= len(inner):
+            return True
+    return False
+
+
+def analyze_frames(frames, decrypt_cfg=None):
     frames = list(frames)
     sessions = {}
 
@@ -444,6 +637,11 @@ def analyze_frames(frames):
         standard = False
         if f.ip_proto == 50 or f.ip6_next == 50:
             info = classify_esp(data)
+            if info and decrypt_cfg:
+                from modules.decryptor import decrypt_esp_packet
+                dec = decrypt_esp_packet(data, decrypt_cfg)
+                if dec:
+                    info["decrypted_inner"] = dec
         elif f.ip_proto == 51 or f.ip6_next == 51:
             info = classify_ah(data)
         elif udp and 4500 in (f.udp_sport, f.udp_dport):
@@ -477,6 +675,12 @@ def analyze_frames(frames):
             ike = classify_ike(data)
             if ike:
                 info = ike
+        if info is None and tcp and 1723 in (f.tcp_sport, f.tcp_dport):
+            info = classify_pptp(data)
+            standard = bool(info)
+        if info is None and udp and 1701 in (f.udp_sport, f.udp_dport):
+            info = classify_l2tp(data)
+            standard = bool(info)
         if info is None and (udp or tcp):
             # DNS IDs and DTLS records can mimic an OpenVPN opcode;
             # both are identifiable, so never call them OpenVPN.
@@ -490,6 +694,8 @@ def analyze_frames(frames):
             if ovpn:
                 standard = 1194 in (f.udp_sport, f.udp_dport,
                                     f.tcp_sport, f.tcp_dport)
+                if _openvpn_looks_unencrypted(data, ovpn):
+                    ovpn["unencrypted_inner"] = True
                 if ovpn["opcode"] in _OVPN_HARD:
                     info = ovpn
                 else:
@@ -647,6 +853,56 @@ def analyze_frames(frames):
                 module=MODULE_ID,
                 evidence=f"{s.a[0]} <-> {s.b[0]} fragmented x{s.fragmented}",
                 pattern="vpn_fragmentation", timestamp=_ts(s.first or 0)))
+        if s.ike_aggressive:
+            findings.append(Finding(
+                title=f"IKEv1 Aggressive Mode detected: {s.a[0]} <-> {s.b[0]}",
+                description="IKEv1 Aggressive Mode transmits the identity and PSK hash unencrypted, exposing it to offline dictionary/brute-force attacks.",
+                severity="high", confidence=Confidence.HIGH,
+                module=MODULE_ID,
+                evidence=f"{s.a[0]}:{s.a[1]} <-> {s.b[0]}:{s.b[1]} IKEv1 Aggressive",
+                pattern="vpn_ike_aggressive_mode", timestamp=_ts(s.first or 0)))
+        if s.weak_algos:
+            findings.append(Finding(
+                title=f"Weak IKE/IPsec cryptography offered: {', '.join(sorted(s.weak_algos))}",
+                description=f"IKE SA proposal includes deprecated/weak algorithms: {', '.join(sorted(s.weak_algos))}"
+                            + (f" (strong also seen: {', '.join(sorted(s.strong_algos))})" if s.strong_algos else "") + ".",
+                severity="medium", confidence=Confidence.HIGH,
+                module=MODULE_ID,
+                evidence=f"{s.a[0]} <-> {s.b[0]} ({', '.join(sorted(s.weak_algos))})",
+                pattern="vpn_weak_crypto", timestamp=_ts(s.first or 0)))
+        if s.proto == "PPTP":
+            findings.append(Finding(
+                title=f"Insecure PPTP VPN detected: {s.a[0]} <-> {s.b[0]}",
+                description="PPTP relies on MS-CHAPv2 and MPPE (RC4), which are cryptographically broken.",
+                severity="high", confidence=Confidence.HIGH,
+                module=MODULE_ID,
+                evidence=f"{s.a[0]}:{s.a[1]} <-> {s.b[0]}:{s.b[1]} PPTP",
+                pattern="vpn_weak_protocol", timestamp=_ts(s.first or 0)))
+        if s.proto == "L2TP" and frozenset((s.a[0], s.b[0])) not in ike_pairs:
+            findings.append(Finding(
+                title=f"Unencrypted L2TP tunnel (no IPsec observed): {s.a[0]} <-> {s.b[0]}",
+                description="L2TPv2 traffic observed without an accompanying IKE/IPsec session between the endpoints.",
+                severity="medium", confidence=Confidence.MEDIUM,
+                module=MODULE_ID,
+                evidence=f"{s.a[0]}:{s.a[1]} <-> {s.b[0]}:{s.b[1]} L2TP",
+                pattern="vpn_unencrypted_l2tp", timestamp=_ts(s.first or 0)))
+        if s.unencrypted_ovpn:
+            findings.append(Finding(
+                title=f"Unencrypted OpenVPN data channel (cipher none): {s.a[0]} <-> {s.b[0]}",
+                description="OpenVPN data packets carry raw cleartext IPv4/IPv6 headers inside the tunnel.",
+                severity="high", confidence=Confidence.HIGH,
+                module=MODULE_ID,
+                evidence=f"{s.a[0]}:{s.a[1]} <-> {s.b[0]}:{s.b[1]} OpenVPN cipher none",
+                pattern="vpn_unencrypted_openvpn", timestamp=_ts(s.first or 0)))
+        if s.decrypted_inner:
+            preview = s.decrypted_inner[0].get("summary", "inner IP packet")
+            findings.append(Finding(
+                title=f"IPsec ESP tunnel decrypted ({len(s.decrypted_inner)} pkt): {s.a[0]} <-> {s.b[0]}",
+                description=f"Decrypted {len(s.decrypted_inner)} ESP packet(s) using configured SA. First inner: {preview}",
+                severity="info", confidence=Confidence.HIGH,
+                module=MODULE_ID,
+                evidence=f"{s.a[0]} <-> {s.b[0]} ESP decrypted x{len(s.decrypted_inner)}",
+                pattern="vpn_esp_decrypted", timestamp=_ts(s.first or 0)))
 
     # Possible leaks: private VPN endpoint talking cleartext/DNS
     # outside the tunnel while the session is active.

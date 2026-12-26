@@ -37,6 +37,7 @@ TCP_SERVICES = {
     4840: ("OPC UA", "readable"), 50051: ("gRPC", "readable"),
     5060: ("SIP", "readable"), 5432: ("PostgreSQL", "readable"),
     5672: ("AMQP", "readable"), 5671: ("AMQPS", "encrypted"), 6379: ("Redis", "readable"),
+    2525: ("SMTP", "readable"),
     6667: ("IRC", "readable"), 8883: ("MQTTS", "encrypted"),
     9200: ("Elasticsearch", "readable"), 102: ("S7comm", "readable"),
     179: ("BGP", "readable"), 20000: ("DNP3", "readable"),
@@ -354,6 +355,11 @@ def _detail(proto, data, client):
             if first and sum(ch.isprintable() for ch in first) < len(first) * 0.95:
                 first = ""
             return first or (f"mentioning {', '.join(s[:3])}" if s else "")
+        if proto in ("SMTP", "SMTP submission"):
+            from modules.smtp_analysis import is_tls_record
+            if is_tls_record(data):
+                sni = _tls_sni(data)
+                return "STARTTLS encrypted record" + (f" for {sni}" if sni else "")
         if proto in ("FTP", "Telnet", "SMTP", "POP3", "IMAP", "HTTP",
                      "SMTP submission"):
             first = t.strip().splitlines()[0][:90] if t.strip() else ""
@@ -813,7 +819,10 @@ def _validate(proto, data):
             if _printable_ratio(data) > 0.85:
                 return True, ""
             return False, "HTTP payload is not readable text"
-        if proto in ("FTP", "Telnet", "SMTP", "POP3", "IMAP"):
+        if proto in ("SMTP", "SMTP submission"):
+            from modules.smtp_analysis import validate_smtp_payload
+            return validate_smtp_payload(data)
+        if proto in ("FTP", "Telnet", "POP3", "IMAP"):
             if _printable_ratio(data) > 0.85:
                 return True, ""
             if proto == "Telnet" and b"\xff" in data:
@@ -824,12 +833,6 @@ def _validate(proto, data):
                 if not stripped or _printable_ratio(stripped) > 0.7:
                     return True, ""
             return False, f"{proto} payload is not readable text"
-        if proto == "SMTP submission":
-            first = data.split(b"\n", 1)[0].upper()
-            if first.startswith((b"EHLO", b"HELO", b"MAIL", b"RCPT", b"DATA",
-                                 b"AUTH", b"STARTTLS", b"QUIT", b"220", b"250")):
-                return True, ""
-            return False, "no SMTP command or greeting"
         if proto in ("SSDP", "RTSP"):
             first = data.split(b"\n", 1)[0]
             if b"HTTP/" in first or first.startswith(

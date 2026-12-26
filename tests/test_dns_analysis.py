@@ -237,3 +237,140 @@ class TestDetectTunneling:
         findings = detect_tunneling(events, threshold=5.0, min_span=0.5)
         rate_findings = [f for f in findings if "High DNS query rate" in f.title]
         assert rate_findings == []
+
+
+# ── Regression & advanced DNS detection tests ────────────────────────────────
+
+class TestDnsUpgrades:
+    def test_dns_pointer_cycle_does_not_loop_or_duplicate(self):
+        from modules.frames import _dns_name
+        # Offset 0 points directly to offset 0 (self-referencing pointer)
+        name, end = _dns_name(b"\xc0\x00", 0)
+        assert name == ""
+        assert end == 2
+
+    def test_dns_parse_txt_rcode_and_ttl(self):
+        import struct
+        from modules.frames import Frame, _parse_dns
+        # Build DNS response: id=0x1234, QR=1, rcode=0, qd=1, an=1, TXT "hello world", ttl=60
+        qname = b"\x04test\x03com\x00"
+        question = qname + struct.pack(">HH", 16, 1)
+        txt_data = b"\x0bhello world"
+        answer = b"\xc0\x0c" + struct.pack(">HHIH", 16, 1, 60, len(txt_data)) + txt_data
+        header = struct.pack(">HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+        fr = Frame()
+        _parse_dns(fr, header + question + answer)
+        assert fr.dns_rcode == 0
+        assert fr.dns_qtype == 16
+        assert "hello world" in fr.dns_answers
+        assert fr.dns_ttls == (60,)
+
+    def test_ipv6_dns_queries_keep_addresses(self):
+        ipv6_pkt = MockPacket(
+            dns=MockLayer(flags_response="False", qry_name="example.com", qry_type="28"),
+            ip=None,
+        )
+        ipv6_pkt.ipv6 = MockLayer(src="2001:db8::10", dst="2001:db8::53")
+        extracted = extract_dns_queries([ipv6_pkt])
+        assert extracted[0]["src"] == "2001:db8::10"
+        assert extracted[0]["dst"] == "2001:db8::53"
+        assert extracted[0]["type"] == "AAAA"
+
+    def test_dga_two_part_tld_and_nxdomain_burst(self):
+        from modules.dns_analysis import detect_dga
+        events = [
+            {
+                "name": f"xk9q2m7z4p1w8v{i}r.co.uk",
+                "type": "A",
+                "src": "8.8.8.8",
+                "dst": "10.0.0.5",
+                "answers": [],
+                "is_response": True,
+                "rcode": 3,
+                "ttl": None,
+                "txid": str(i),
+                "timestamp": "2024-01-01T00:00:00",
+            }
+            for i in range(6)
+        ]
+        patterns = {f.pattern for f in detect_dga(events)}
+        assert "dga" in patterns
+        assert "dga_nxdomain_burst" in patterns
+
+    def test_subdomain_cardinality_and_null_any_abuse(self):
+        events = [
+            {
+                "name": f"a{i:02d}x9k2m7z{i}.tunnel.example.net",
+                "type": "NULL" if i < 3 else ("ANY" if i < 8 else "TXT"),
+                "src": "10.0.0.5",
+                "dst": "8.8.8.8",
+                "answers": [],
+                "is_response": False,
+                "rcode": -1,
+                "ttl": None,
+                "txid": str(i),
+                "timestamp": "2024-01-01T00:00:00",
+            }
+            for i in range(18)
+        ]
+        patterns = {f.pattern for f in detect_tunneling(events)}
+        assert "dns_tunneling_cardinality" in patterns
+        assert "dns_tunneling_null" in patterns
+        assert "dns_any_abuse" in patterns
+
+    def test_fast_flux_rebinding_and_spoofing(self):
+        from modules.dns_analysis import detect_dns_threats
+        events = [
+            {
+                "name": "flux.evil.example",
+                "type": "A",
+                "src": "8.8.8.8",
+                "dst": "10.0.0.5",
+                "answers": [f"198.51.100.{i}" for i in range(1, 8)],
+                "is_response": True,
+                "rcode": 0,
+                "ttl": 30,
+                "txid": "100",
+                "timestamp": "2024-01-01T00:00:00",
+            },
+            {
+                "name": "rebind.evil.example",
+                "type": "A",
+                "src": "8.8.8.8",
+                "dst": "10.0.0.5",
+                "answers": ["127.0.0.1"],
+                "is_response": True,
+                "rcode": 0,
+                "ttl": 60,
+                "txid": "200",
+                "timestamp": "2024-01-01T00:00:01",
+            },
+            {
+                "name": "bank.example",
+                "type": "A",
+                "src": "10.0.0.99",
+                "dst": "10.0.0.5",
+                "answers": ["203.0.113.55"],
+                "is_response": True,
+                "rcode": 0,
+                "ttl": 60,
+                "txid": "300",
+                "timestamp": "2024-01-01T00:00:02",
+            },
+            {
+                "name": "bank.example",
+                "type": "A",
+                "src": "8.8.8.8",
+                "dst": "10.0.0.5",
+                "answers": ["198.51.100.10"],
+                "is_response": True,
+                "rcode": 0,
+                "ttl": 60,
+                "txid": "300",
+                "timestamp": "2024-01-01T00:00:02",
+            },
+        ]
+        patterns = {f.pattern for f in detect_dns_threats(events)}
+        assert "dns_fast_flux" in patterns
+        assert "dns_rebinding" in patterns
+        assert "dns_spoofing" in patterns
