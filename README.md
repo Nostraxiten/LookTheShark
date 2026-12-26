@@ -1,4 +1,4 @@
-# LookTheShark 7.15.0
+# LookTheShark 7.16.0
 
 **Forensic Network Capture Translator and Protocol Analysis Framework**
 
@@ -21,7 +21,7 @@ The pcap can lie. LookTheShark does not: every finding carries its evidence, a c
 
 All tool output is in English. Captured content (emails, usernames, passwords, texts) is shown verbatim in its original language.
 
-**Current release: LookTheShark 7.15.0.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
+**Current release: LookTheShark 7.16.0.** Versioning follows semantic versioning from the first public release; earlier named releases have been renumbered into the 7.x line to reflect the actual number of major, minor and patch changes shipped. LookTheShark translates captures into evidence-backed findings, with Bluetooth HCI/BLE and botnet/C2 shape detection included.
 
 ## What you get
 
@@ -228,6 +228,10 @@ LookTheShark/
 The `reputation_offline` module reads plain-text IOC lists from `data/reputation_feeds/` and matches them locally. No traffic leaves the machine. Drop public feed files (for example Feodo Tracker C2 lists) in that folder and LookTheShark loads them on the next run.
 
 ## Changelog
+
+### LookTheShark 7.16.0
+
+- Cleartext HTTP chat transcripts: web-chat traffic (POST /send forms, GET /poll JSON, direct IP-to-IP JSON) is reassembled per TCP direction, deduplicated across retransmits and poll repeats, and reordered by application sequence/timestamp, so the story prints the conversation in reading order with sender IPs. Synthetic fixture generator in `tests/make_chat_pcap.py`.
 
 ### LookTheShark 7.15.0
 

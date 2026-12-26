@@ -1592,6 +1592,12 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         _cov[0] = max(_cov[0], sum(_sess.packets.values()))
         _cov[2].add(f"VPN session {_sess.a[0]}:{_sess.a[1]} <-> "
                     f"{_sess.b[0]}:{_sess.b[1]}")
+    try:
+        from modules.chat_transcript import analyze_frames as _chat_analyze
+        chat_result = _chat_analyze(all_frames)
+    except Exception:
+        chat_result = {"findings": [], "lines": [], "conversations": []}
+    findings.extend(chat_result["findings"])
     for mac, src, when, text, conf in botnet_result["actions"]:
         dev = None
         if mac:
@@ -1727,6 +1733,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         simplified.extend(bluetooth_result["lines"])
     if vpn_result["lines"]:
         simplified.extend(vpn_result["lines"])
+    if chat_result["lines"]:
+        simplified.extend(chat_result["lines"])
 
     # Users and passwords in plain sight, every one of them.
     simplified.append("Users and passwords in plain sight:")
@@ -2061,6 +2069,8 @@ def analyze_packets_detailed(packets, synthetic_suspect=False):
         full.extend(bluetooth_result["lines"])
     if vpn_result["lines"]:
         full.extend(vpn_result["lines"])
+    if chat_result["lines"]:
+        full.extend(chat_result["lines"])
     if mails:
         full.append("EMAILS READ IN CLEARTEXT (all)")
         for mail in sorted(mails, key=lambda m: m["time"]):
