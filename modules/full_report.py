@@ -15,7 +15,6 @@ import os
 import re
 
 _STR_RE = re.compile(rb"[ -~]{4,}")
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
 def _clean(text):
@@ -48,10 +47,14 @@ def _packet_lines(packets):
         dst = fr.ip_dst or fr.ip6_dst or fr.eth_dst or \
             getattr(fr, "bt_peer", "") or getattr(fr, "bt_addr", "") \
             or "Bluetooth peer"
+        # Bracket IPv6 endpoints: unbracketed addr:port is ambiguous
+        # (and anonymisation cannot tell address from port).
+        src_ep = f"[{src}]" if ":" in str(src) else src
+        dst_ep = f"[{dst}]" if ":" in str(dst) else dst
         if fr.tcp_sport >= 0:
-            endpoints = f"{src}:{fr.tcp_sport} -> {dst}:{fr.tcp_dport}"
+            endpoints = f"{src_ep}:{fr.tcp_sport} -> {dst_ep}:{fr.tcp_dport}"
         elif fr.udp_sport >= 0:
-            endpoints = f"{src}:{fr.udp_sport} -> {dst}:{fr.udp_dport}"
+            endpoints = f"{src_ep}:{fr.udp_sport} -> {dst_ep}:{fr.udp_dport}"
         else:
             endpoints = f"{src} -> {dst}"
         key = (fr.tcp_sport, fr.tcp_dport, fr.tcp_flags,
@@ -105,31 +108,28 @@ def build_full_markdown(out_path, findings_raw, config, capture_info,
                         files=None, packets=None):
     """Write the giant Markdown. Returns (path, packet_lines)."""
     anonymize = bool(config.get("anonymize"))
-    anon_map = {}
+    # Shared mapping/labels with the normal and hyper reports.
+    anon_map = config.setdefault("anon_map", {}) if anonymize else {}
 
     def anon(text):
         if not anonymize or not text:
             return text
-        def repl(m):
-            ip = m.group(0)
-            if ip not in anon_map:
-                anon_map[ip] = f"host-{len(anon_map) + 1}"
-            return anon_map[ip]
-        return _IPV4_RE.sub(repl, text)
+        from modules.report_builder import anonymize_text
+        return anonymize_text(str(text), anon_map)
 
     packet_count = 0
     with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write("# LookingTheShark full data (100%, repeats included)\n\n")
+        fh.write("# LookTheShark full data (100%, repeats included)\n\n")
         fh.write("The normal output aggregates above the threshold of 10 "
                  "and says \"there is more\" where it trims. This file "
                  "trims nothing: every finding before aggregation, the "
                  "untrimmed story, every extractable file and every "
                  "packet, repeats included.\n\n")
-        fh.write(f"**Capture**: {capture_info.get('name', '')}  \n")
+        fh.write(f"**Capture**: {anon(capture_info.get('name', ''))}  \n")
         fh.write(f"**Packets**: {capture_info.get('packets', '')}  \n")
         fh.write(f"**Duration**: {capture_info.get('duration', '')}  \n")
-        fh.write(f"**Path**: {capture_info.get('path', '')}\n\n")
-        notice = config.get("synthetic_notice", "")
+        fh.write(f"**Path**: {anon(capture_info.get('path', ''))}\n\n")
+        notice = anon(config.get("synthetic_notice", ""))
         if notice:
             fh.write("> **" + notice.replace("\n", "\n> ") + "\n\n")
 
@@ -156,14 +156,19 @@ def build_full_markdown(out_path, findings_raw, config, capture_info,
             if fd.interpretation:
                 fh.write(f"- **Interpretation**: {anon(fd.interpretation)}\n")
             if getattr(fd, "mitre_name", ""):
-                fh.write(f"- **MITRE**: {fd.mitre_name}\n")
+                fh.write(f"- **MITRE**: {anon(fd.mitre_name)}\n")
+            if getattr(fd, "devices", ""):
+                fh.write(f"- **Devices**: {anon(fd.devices)}\n")
+            if getattr(fd, "recommendation", ""):
+                fh.write(f"- **Recommendation**: "
+                         f"{anon(fd.recommendation)}\n")
             fh.write("\n")
 
         if files:
             fh.write(f"## Extractable files (all {len(files)})\n\n")
             for i, f in enumerate(files, 1):
-                fh.write(f"{i}. {f['name']} - {f['size']} bytes - "
-                         f"{f['category']} - {f['source']} - "
+                fh.write(f"{i}. {anon(f['name'])} - {f['size']} bytes - "
+                         f"{f['category']} - {anon(f['source'])} - "
                          f"sha256 {f['sha256']}\n")
             fh.write("\n")
 

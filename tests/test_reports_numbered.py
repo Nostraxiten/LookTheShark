@@ -112,8 +112,8 @@ def test_report_version_metadata_is_current(tmp_path):
     import json
     from modules.report_builder import export_json, export_markdown
     from ui.banner import RELEASE, VERSION
-    assert VERSION == "7.16.0"
-    assert RELEASE == "LookTheShark 7.16.0"
+    assert VERSION == "7.16.3"
+    assert RELEASE == "LookTheShark 7.16.3"
     jp = tmp_path / "r.json"; mp = tmp_path / "r.md"
     export_json([], {"name": "x.pcap", "packets": 0}, str(jp))
     export_markdown([], {"name": "x.pcap", "packets": 0, "duration": "0s"}, str(mp))
@@ -122,3 +122,47 @@ def test_report_version_metadata_is_current(tmp_path):
     assert data["metadata"]["release"] == RELEASE
     assert RELEASE in mp.read_text()
     assert "v1.0" not in mp.read_text()
+
+
+def test_anonymized_reports_share_labels_and_json_has_story(
+        tmp_path, monkeypatch):
+    import json
+    import re
+    from modules import Finding
+    monkeypatch.chdir(tmp_path)
+    reset_raw_findings()
+    finding = Finding(
+        title="Chat 192.168.1.10 -> 2001:db8::5",
+        description="host 192.168.1.10 talked to [2001:db8::5]:80 "
+                    "and fe80::1ff:fe23:4567",
+        severity="medium", confidence="high", module="chat",
+        evidence="192.168.1.10 <-> 2001:db8::5",
+        devices="192.168.1.10, 2001:db8::5",
+        interpretation="signal from 192.168.1.10 | x | y")
+    config = {"format": "md,json,html", "full_report": True,
+              "hyper_html": True, "anonymize": True,
+              "output_base": "anon",
+              "story_text": "192.168.1.10 met 2001:db8::5\n",
+              "story_full_text": "FULL 2001:db8::5 then 192.168.1.10\n",
+              "findings_raw": [finding], "extractable_files": []}
+    build_reports([finding], config,
+                  {"name": "anon.pcap", "packets": 2, "duration": "0:01",
+                   "path": "anon.pcap"})
+    folder = tmp_path / "reports" / "anon"
+    texts = {}
+    for suffix in (".md", ".json", ".html", "-full.md", "-hyper.html"):
+        texts[suffix] = (folder / f"anon-001{suffix}").read_text(
+            encoding="utf-8")
+        for raw in ("192.168.1.10", "2001:db8::5",
+                    "fe80::1ff:fe23:4567"):
+            assert raw not in texts[suffix], (suffix, raw)
+    # Same host, same label in every report of the run.
+    label = re.search(r"Chat (host-[A-Z]+) -> (host-[A-Z]+)",
+                      texts[".md"])
+    assert label
+    for suffix, text in texts.items():
+        assert label.group(1) in text, suffix
+        assert label.group(2) in text, suffix
+    data = json.loads(texts[".json"])
+    assert data["story"]
+    assert label.group(1) in data["story"]

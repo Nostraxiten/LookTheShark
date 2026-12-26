@@ -9,6 +9,7 @@ import os
 import re
 import json
 import dataclasses
+import ipaddress
 from collections import defaultdict
 from typing import List
 
@@ -26,7 +27,19 @@ MODULE_ID   = "report"
 # ──────────────────────────────────────────────────────
 # IP anonymisation
 # ──────────────────────────────────────────────────────
-_IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# IPv4 and IPv6 (full, compressed and bracketed forms).  Candidates
+# are validated with ipaddress before replacement, so MAC addresses,
+# clock times and version strings are left alone.
+_IP_PATTERN = re.compile(
+    r"(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:\d{1,3}\.){3}\d{1,3}"
+    r"|::(?:[0-9A-Fa-f]{1,4}:)*(?:\d{1,3}\.){3}\d{1,3}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:[0-9A-Fa-f]{1,4}"
+    r"(?::[0-9A-Fa-f]{1,4}){0,6}"
+    r"|::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:"
+    r"|::"
+    r"|(?:\d{1,3}\.){3}\d{1,3}")
 
 
 def _index_to_label(index: int) -> str:
@@ -47,11 +60,20 @@ def _anonymize_text(text: str, mapping: dict) -> str:
 
     def _repl(match):
         ip = match.group(0)
-        if ip not in mapping:
-            mapping[ip] = _index_to_label(len(mapping))
-        return mapping[ip]
+        try:
+            canonical = str(ipaddress.ip_address(ip))
+        except ValueError:
+            return ip
+        if canonical not in mapping:
+            mapping[canonical] = _index_to_label(len(mapping))
+        return mapping[canonical]
 
-    return _IP_PATTERN.sub(_repl, text)
+    return _IP_PATTERN.sub(_repl, str(text))
+
+
+# Shared by the normal, full-data and hyper reports of one run, so a
+# host keeps the same host-X label in every file.
+anonymize_text = _anonymize_text
 
 
 def anonymize_findings(findings: List[Finding], mapping: dict = None) -> List[Finding]:
@@ -62,10 +84,12 @@ def anonymize_findings(findings: List[Finding], mapping: dict = None) -> List[Fi
     anonymized = []
     for f in findings:
         f_copy = dataclasses.replace(f)
-        f_copy.title = _anonymize_text(f_copy.title, mapping)
-        f_copy.description = _anonymize_text(f_copy.description, mapping)
-        f_copy.evidence = _anonymize_text(f_copy.evidence, mapping)
-        f_copy.devices = _anonymize_text(f_copy.devices, mapping)
+        for field_name in ("title", "description", "evidence",
+                           "devices", "interpretation",
+                           "recommendation", "mitre_name"):
+            setattr(f_copy, field_name,
+                    _anonymize_text(getattr(f_copy, field_name, ""),
+                                    mapping))
         anonymized.append(f_copy)
 
     return anonymized
@@ -139,7 +163,8 @@ def export_html(findings: List[Finding], capture_info: dict, out_path: str, synt
         f.write(content)
 
 
-def export_json(findings: List[Finding], capture_info: dict, out_path: str):
+def export_json(findings: List[Finding], capture_info: dict, out_path: str,
+                story_text: str = ""):
     data = {
         "metadata": {
             "tool": "LookTheShark",
@@ -148,7 +173,9 @@ def export_json(findings: List[Finding], capture_info: dict, out_path: str):
             "capture_file": capture_info.get("name", ""),
             "packets": capture_info.get("packets", 0),
         },
-        "story": capture_info.get("story_text", ""),
+        # The story lives in config, not capture_info; reading it
+        # from capture_info shipped an empty story in every JSON.
+        "story": story_text or capture_info.get("story_text", ""),
         "synthetic_assessment": capture_info.get("synthetic_assessment"),
         "findings": [dataclasses.asdict(f) for f in findings]
     }
@@ -209,10 +236,19 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
 
     # Anonymise if requested (one shared mapping per report run)
     story_text = config.get("story_text", "")
+    synthetic_notice = config.get("synthetic_notice", "")
+    capture_export = dict(capture_info or {})
     if config.get("anonymize", False):
-        anon_map = {}
+        # One mapping for the whole run: full/hyper reports read it
+        # from config, so labels match across every file.
+        anon_map = config.setdefault("anon_map", {})
         findings_to_export = aggregate_findings(anonymize_findings(findings, anon_map))
         story_text = _anonymize_text(story_text, anon_map)
+        synthetic_notice = _anonymize_text(synthetic_notice, anon_map)
+        for key in ("name", "path"):
+            if capture_export.get(key):
+                capture_export[key] = _anonymize_text(
+                    capture_export[key], anon_map)
     else:
         findings_to_export = aggregate_findings(findings)
 
@@ -232,17 +268,17 @@ def build_reports(findings: List[Finding], config: dict, capture_info: dict) -> 
 
     if "md" in normal_fmt:
         path = f"{base_name}.md"
-        export_markdown(findings_to_export, capture_info, path, story_text, config.get("synthetic_notice", ""))
+        export_markdown(findings_to_export, capture_export, path, story_text, synthetic_notice)
         print(f"[+] Markdown report generated: {path}")
 
     if "html" in normal_fmt:
         path = f"{base_name}.html"
-        export_html(findings_to_export, capture_info, path, config.get("synthetic_notice", ""), story_text)
+        export_html(findings_to_export, capture_export, path, synthetic_notice, story_text)
         print(f"[+] HTML report generated: {path}")
 
     if "json" in normal_fmt:
         path = f"{base_name}.json"
-        export_json(findings_to_export, capture_info, path)
+        export_json(findings_to_export, capture_export, path, story_text)
         print(f"[+] JSON report generated: {path}")
 
     # The giant: 100% of the data, repeats included, by default.

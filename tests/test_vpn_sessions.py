@@ -150,7 +150,9 @@ def test_random_payloads_no_false_positive():
 def test_openvpn_tls_auth_hard_reset():
     # opcode + session(8) + HMAC(20) + replay id(8) + acklen + pkt id(4)
     client = bytearray(42); client[0] = 7 << 3; client[37] = 0
+    client[1:9] = b"\x01" * 8
     server = bytearray(54); server[0] = 8 << 3; server[37] = 1
+    server[1:9] = b"\x02" * 8
     frames = [frame("192.168.1.5", "203.0.113.9", bytes(client),
                     dport=1194, when=1000),
               frame("203.0.113.9", "192.168.1.5", bytes(server),
@@ -177,3 +179,143 @@ def test_nat_t_ike_marker_and_bare_esp():
     ]
     protos = {s.proto for s in analyze_frames(frames)["sessions"]}
     assert protos == {"IKE/IPsec", "IPsec ESP"}
+
+
+def ovpn_control(opcode, session=b"\x01" * 8, acks=0, payload=b"",
+                 hmac_len=0, replay_len=8, key=0):
+    data = bytearray()
+    data.append((opcode << 3) | key)
+    data += session
+    if hmac_len:
+        data += b"\xaa" * hmac_len + b"\x00" * replay_len
+    data.append(acks)
+    data += b"\x00" * (acks * 4)
+    if acks:
+        data += b"\x02" * 8
+    if opcode != 5:  # ACK_V1 has no packet-id and no payload
+        data += b"\x00" * 4 + payload
+    return bytes(data)
+
+
+def test_openvpn_ack_v1_exact_length_joins_session():
+    frames = [
+        frame("192.168.1.5", "203.0.113.9", ovpn_control(7), dport=1194,
+              when=1000),
+        frame("203.0.113.9", "192.168.1.5",
+              ovpn_control(8, session=b"\x02" * 8, acks=1), sport=1194,
+              dport=40000, when=1001),
+        frame("192.168.1.5", "203.0.113.9", ovpn_control(5, acks=1),
+              dport=1194, when=1002),
+    ]
+    sess = analyze_frames(frames)["sessions"][0]
+    assert sess.control == 1
+    assert sum(sess.packets.values()) == 3
+
+
+def test_openvpn_tls_auth_sha256_and_sha512_hard_resets():
+    for hmac_len in (32, 64):
+        client = ovpn_control(7, hmac_len=hmac_len)
+        server = ovpn_control(8, session=b"\x02" * 8, acks=1,
+                              hmac_len=hmac_len)
+        frames = [
+            frame("192.168.1.5", "203.0.113.9", client, dport=8443,
+                  when=1000),
+            frame("203.0.113.9", "192.168.1.5", server, sport=8443,
+                  dport=40000, when=1001),
+        ]
+        sess = analyze_frames(frames)["sessions"][0]
+        assert sess.hard_resets == 2
+
+
+def test_openvpn_tls_crypt_and_tls_crypt_v2_hard_resets():
+    # tls-crypt: opcode + session(8) + replay id(8) + tag(32) +
+    # encrypted ack-len/packet-id (client 54 B, server acking 66 B).
+    client = bytearray(b"\xff" * 54)
+    client[0] = 7 << 3
+    client[1:9] = b"\x01" * 8
+    server = bytearray(b"\xff" * 66)
+    server[0] = 8 << 3
+    server[1:9] = b"\x02" * 8
+    frames = [
+        frame("192.168.1.5", "203.0.113.9", bytes(client), dport=8443,
+              when=1000),
+        frame("203.0.113.9", "192.168.1.5", bytes(server), sport=8443,
+              dport=40000, when=1001),
+    ]
+    assert analyze_frames(frames)["sessions"][0].hard_resets == 2
+
+    # tls-crypt-v2 client: tls-crypt hard reset + wrapped client key,
+    # whose length is repeated in the last two bytes.
+    v3 = bytearray(b"\xff" * 353)
+    v3[0] = 10 << 3
+    v3[1:9] = b"\x03" * 8
+    struct.pack_into(">H", v3, len(v3) - 2, 299)
+    result = analyze_frames([
+        frame("192.168.1.5", "203.0.113.9", bytes(v3), dport=8443,
+              when=1000)])
+    assert result["sessions"][0].hard_resets == 1
+
+
+def test_openvpn_hard_reset_key_id_and_zero_session_rejected():
+    bad_key = ovpn_control(7, key=1)
+    zero_session = ovpn_control(7, session=b"\x00" * 8)
+    frames = [
+        frame("192.168.1.5", "203.0.113.9", bad_key, dport=1194,
+              when=1000),
+        frame("192.168.1.6", "203.0.113.9", zero_session, dport=1194,
+              when=1001),
+    ]
+    assert analyze_frames(frames)["sessions"] == []
+
+
+def test_openvpn_tcp_coalesced_and_split_records():
+    hard = ovpn_control(7)
+    data = bytes([9 << 3]) + b"\x00\x00\x01" + b"\x99" * 40
+    coalesced = (struct.pack(">H", len(hard)) + hard
+                 + struct.pack(">H", len(data)) + data)
+    f1 = frame("192.168.1.5", "203.0.113.9", coalesced, dport=443,
+               proto="tcp", when=1000)
+    f1.tcp_seq = 1000
+    result = analyze_frames([f1])
+    sess = result["sessions"][0]
+    assert sess.hard_resets == 1
+    assert sess.data_packets == 1
+    assert sum(sess.packets.values()) == 2
+
+    framed = struct.pack(">H", len(hard)) + hard
+    part1 = frame("192.168.1.5", "203.0.113.9", framed[:6], dport=443,
+                  proto="tcp", when=1000)
+    part1.tcp_seq = 2000
+    part2 = frame("192.168.1.5", "203.0.113.9", framed[6:], dport=443,
+                  proto="tcp", when=1001)
+    part2.tcp_seq = 2006
+    # Retransmit of part1 must not double-count.
+    again = frame("192.168.1.5", "203.0.113.9", framed[:6], dport=443,
+                  proto="tcp", when=1002)
+    again.tcp_seq = 2000
+    result = analyze_frames([part2, part1, again])
+    sess = result["sessions"][0]
+    assert sess.hard_resets == 1
+    assert sum(sess.packets.values()) == 1
+
+
+def test_openvpn_reconnect_new_session_id_not_merged():
+    frames = [
+        frame("192.168.1.5", "203.0.113.9",
+              ovpn_control(7, session=b"\x01" * 8), dport=1194, when=1000),
+        frame("203.0.113.9", "192.168.1.5",
+              ovpn_control(8, session=b"\x02" * 8, acks=1), sport=1194,
+              dport=40000, when=1001),
+        frame("192.168.1.5", "203.0.113.9",
+              ovpn_control(7, session=b"\x03" * 8), dport=1194, when=2000),
+        frame("203.0.113.9", "192.168.1.5",
+              ovpn_control(8, session=b"\x04" * 8, acks=1), sport=1194,
+              dport=40000, when=2001),
+        # Control from an unknown session id must not join either.
+        frame("192.168.1.5", "203.0.113.9",
+              ovpn_control(4, session=b"\x09" * 8, payload=b"\x16\x03\x01"
+                           + b"\x00" * 20), dport=1194, when=2002),
+    ]
+    sessions = analyze_frames(frames)["sessions"]
+    assert len(sessions) == 2
+    assert all(s.control == 0 for s in sessions)

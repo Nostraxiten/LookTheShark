@@ -25,7 +25,8 @@ _OVPN_OPS = {1: "hard-reset-client-v1", 2: "hard-reset-server-v1",
              3: "soft-reset", 4: "control-v1", 5: "ack-v1",
              6: "data-v1", 7: "hard-reset-client-v2",
              8: "hard-reset-server-v2", 9: "data-v2",
-             10: "hard-reset-client-v3"}
+             10: "hard-reset-client-v3", 11: "control-wkc-v1",
+             12: "control-v2", 13: "control-wkc-v2"}
 _OVPN_HARD = {1, 2, 7, 8, 10}
 _IKE_V1_EXCHANGES = {1, 2, 3, 4, 5, 32, 33}
 _IKE_V2_EXCHANGES = {34, 35, 36, 37}
@@ -93,44 +94,89 @@ def classify_openvpn(data, tcp=False):
     opcode, key_id = data[0] >> 3, data[0] & 0x07
     if opcode not in _OVPN_OPS:
         return None
+    # A new session always starts at key_id 0; a hard reset carrying
+    # any other key_id is not a hard reset.
+    if opcode in _OVPN_HARD and key_id != 0:
+        return None
     # Control/hard-reset packets carry an 8-byte session id; data-v2
     # carries a 3-byte peer id.  Anything shorter is not unequivocal.
-    if opcode in (6,) and len(data) < 2:
+    if opcode == 6 and len(data) < 2:
         return None
     if opcode == 9 and len(data) < 4:
         return None
+    protection = None
     if opcode not in (6, 9):
-        # Control layout: opcode + session id (8) + [tls-auth HMAC
-        # (16/20) + replay packet-id (4/8)] + ack-array length +
-        # acks + [remote session id (8) if acks] + packet id (4)
-        # + payload (control only).  Hard resets have no payload,
-        # so their total length must match exactly; that rejects
-        # random/DNS/DTLS payloads with a plausible opcode byte.
-        matched = False
-        for ack_off in (9, 29, 33, 37):
+        if len(data) < 10 or data[1:9] == b"\x00" * 8:
+            return None
+        # Plain / tls-auth control layout: opcode + session id (8) +
+        # [tls-auth HMAC + replay packet-id] + ack-array length +
+        # acks + [remote session id (8) if acks] + packet id (4,
+        # absent on ACK_V1) + payload (control only).  HMAC length
+        # follows --auth: MD5/SHA1/SHA224/SHA256/SHA384/SHA512.
+        # Hard/soft resets and ACKs have no payload, so their total
+        # length must match exactly; that rejects random/DNS/DTLS
+        # payloads with a plausible opcode byte.
+        ack_offsets = [9] + [9 + hmac + replay
+                             for hmac in (16, 20, 28, 32, 48, 64)
+                             for replay in (4, 8)]
+        for ack_off in ack_offsets:
             if len(data) <= ack_off:
                 continue
             acks = data[ack_off]
-            if acks > 16:
+            if acks > 8:
                 continue
-            need = ack_off + 1 + acks * 4 + (8 if acks else 0) + 4
-            if opcode in _OVPN_HARD:
+            need = ack_off + 1 + acks * 4 + (8 if acks else 0) \
+                + (0 if opcode == 5 else 4)
+            if opcode in _OVPN_HARD or opcode in (3, 5):
                 if need == len(data):
-                    matched = True
+                    protection = "plain" if ack_off == 9 else "tls-auth"
                     break
-            elif need <= len(data):
-                matched = True
+            elif need < len(data):
+                protection = "plain" if ack_off == 9 else "tls-auth"
                 break
-        if not matched:
+        if protection is None and opcode in _OVPN_HARD:
+            # tls-crypt: opcode + session id (8) + replay id (8) +
+            # auth tag (32) + encrypted ack array/packet id.  The
+            # client's hard reset acks nothing (54 B); the server's
+            # acks the client's message 0 (66 B).  tls-crypt-v2
+            # (opcode 10) appends the wrapped client key, whose
+            # length is repeated in the final two bytes.
+            if opcode == 10:
+                if len(data) >= 54 + 290:
+                    wkc_len = struct.unpack_from(
+                        ">H", data, len(data) - 2)[0]
+                    if wkc_len == len(data) - 54:
+                        protection = "tls-crypt-v2"
+            elif opcode in (1, 7) and len(data) == 54:
+                protection = "tls-crypt"
+            elif opcode in (2, 8) and len(data) in (54, 66):
+                protection = "tls-crypt"
+        if protection is None and opcode not in _OVPN_HARD:
+            # tls-crypt control/ack/soft-reset: 49-byte clear header
+            # (above) + encrypted ack array, packet id and payload.
+            # ACK and soft-reset lengths are exact for some ack
+            # count; control carries a payload on top.
+            for acks in range(9):
+                need = 49 + 1 + acks * 4 + (8 if acks else 0) \
+                    + (0 if opcode == 5 else 4)
+                if opcode in (3, 5):
+                    if need == len(data):
+                        protection = "tls-crypt"
+                        break
+                elif need < len(data):
+                    protection = "tls-crypt"
+                    break
+        if protection is None:
             return None
     info = {"proto": "OpenVPN", "opcode": opcode, "key_id": key_id,
             "kind": _OVPN_OPS[opcode]}
+    if protection:
+        info["protection"] = protection
     if opcode not in (6, 9):
         info["session_id"] = data[1:9].hex()
     if opcode == 9:
         info["peer_id"] = int.from_bytes(data[1:4], "big")
     return info
-
 
 def classify_ike(data):
     if len(data) < 28:
@@ -196,14 +242,17 @@ class _Session:
         self.esp_seq = defaultdict(list)   # (src, spi) -> [seq]
         self.ike_spis = set()
         self.standard_port = False
+        self.session_ids = set()
+        self.hard_reset_ids = defaultdict(set)
+        self.protections = set()
 
-    def add(self, f, info):
+    def add(self, f, info, nbytes=None):
         src = (_src(f), f.udp_sport if f.udp_sport >= 0 else f.tcp_sport)
         if self.first is None or f.time < self.first:
             self.first = f.time
         self.last = max(self.last or f.time, f.time)
         self.packets[src] += 1
-        self.bytes[src] += f.payload_len
+        self.bytes[src] += f.payload_len if nbytes is None else nbytes
         self.max_len = max(self.max_len, f.length)
         if f.ip_frag_more or f.ip_frag_offset:
             self.fragmented += 1
@@ -227,8 +276,14 @@ class _Session:
                 if info.get("keepalive"):
                     self.keepalives += 1
         elif self.proto == "OpenVPN":
+            if info.get("session_id"):
+                self.session_ids.add(info["session_id"])
+            if info.get("protection"):
+                self.protections.add(info["protection"])
             if info["opcode"] in _OVPN_HARD:
                 self.hard_resets += 1
+                if info.get("session_id"):
+                    self.hard_reset_ids[src].add(info["session_id"])
             elif info["opcode"] in (6, 9):
                 self.data_packets += 1
             else:
@@ -245,14 +300,141 @@ class _Session:
             self.data_packets += 1
 
 
+
+def _openvpn_tcp_records(frames):
+    """Reassemble OpenVPN-over-TCP streams into length-prefixed records.
+
+    TCP segmentation is arbitrary: one segment may coalesce several
+    OpenVPN packets and one packet may be split across segments (or
+    retransmitted).  Counting segments therefore miscounts packets
+    and can miss a split hard reset entirely.  Returns (records,
+    consumed_frame_ids); a flow pair is accepted only when a hard
+    reset record is present, so random TCP stays unclaimed.
+    """
+    flows = defaultdict(list)
+    for f in frames:
+        if f.tcp_sport >= 0 and f.tcp_dport >= 0 and f.payload:
+            flows[(_src(f), f.tcp_sport, _dst(f), f.tcp_dport)].append(f)
+    parsed = {}
+    for key, segments in flows.items():
+        # Cheap gate before reassembly: a segment starting with a
+        # plausible length + OpenVPN opcode, or the standard port.
+        gated = 1194 in (key[1], key[3]) or any(
+            len(f.payload) >= 3
+            and (f.payload[2] >> 3) in _OVPN_OPS
+            and 1 <= struct.unpack_from(">H", f.payload, 0)[0] <= 65535
+            for f in segments)
+        if not gated:
+            continue
+        if any(f.tcp_seq for f in segments):
+            segments = sorted(segments, key=lambda f: (f.tcp_seq, f.time))
+            stream = bytearray()
+            spans = []
+            base = None
+            for f in segments:
+                if base is None:
+                    base = f.tcp_seq
+                offset = f.tcp_seq - base
+                if offset < 0:
+                    continue
+                if offset > len(stream):
+                    if offset - len(stream) > 65536:
+                        break
+                    stream += b"\x00" * (offset - len(stream))
+                end = offset + len(f.payload)
+                if end > len(stream):
+                    spans.append((len(stream), end, f))
+                    stream += f.payload[len(stream) - offset:]
+                if len(stream) > 8 * 1024 * 1024:
+                    break
+        else:
+            segments = sorted(segments, key=lambda f: f.time)
+            stream = bytearray()
+            spans = []
+            for f in segments:
+                spans.append((len(stream), len(stream) + len(f.payload), f))
+                stream += f.payload
+        records = []
+        pos = 0
+        while pos + 2 <= len(stream):
+            length = struct.unpack_from(">H", stream, pos)[0]
+            if length < 1 or pos + 2 + length > len(stream):
+                break
+            record = bytes(stream[pos + 2:pos + 2 + length])
+            info = classify_openvpn(record)
+            if info is None:
+                break
+            frame = next((f for a, b, f in spans if a <= pos < b),
+                         segments[0])
+            records.append((frame, info, length + 2))
+            pos += 2 + length
+        if records:
+            parsed[key] = records
+    accepted, consumed = [], set()
+    pairs = defaultdict(list)
+    for key in parsed:
+        pairs[frozenset((key[:2], key[2:]))].append(key)
+    for keys in pairs.values():
+        records = [r for key in keys for r in parsed[key]]
+        if not any(info["opcode"] in _OVPN_HARD
+                   for _, info, _ in records):
+            continue
+        accepted.extend(records)
+        for key in keys:
+            consumed.update(id(f) for f in flows[key])
+    accepted.sort(key=lambda r: r[0].time)
+    return accepted, consumed
+
+
 def analyze_frames(frames):
     frames = list(frames)
     sessions = {}
+
+    def get_session(info, a, b, transport, f):
+        candidates = [sess for key, sess in sessions.items()
+                      if key[:4] == (info["proto"], a, b, transport)]
+        if info["proto"] == "OpenVPN" and info.get("session_id"):
+            for sess in candidates:
+                if info["session_id"] in sess.session_ids:
+                    return sess
+            if info["opcode"] in _OVPN_HARD:
+                src = (_src(f),
+                       f.udp_sport if f.udp_sport >= 0 else f.tcp_sport)
+                # The peer's hard reset joins a session that has no
+                # hard reset from this endpoint yet.  A second hard
+                # reset from the same endpoint with a new session id
+                # is a reconnect, not the same session: do not merge
+                # its volume/handshake.
+                unpaired = [sess for sess in candidates
+                            if not sess.hard_reset_ids.get(src)]
+                if unpaired:
+                    return unpaired[-1]
+                if candidates:
+                    key = (info["proto"], a, b, transport,
+                           info["session_id"])
+                    sess = sessions[key] = _Session(
+                        info["proto"], a, b, transport)
+                    return sess
+        if candidates:
+            return candidates[0]
+        key = (info["proto"], a, b, transport, "")
+        sess = sessions[key] = _Session(info["proto"], a, b, transport)
+        return sess
+
+    tcp_records, consumed = _openvpn_tcp_records(frames)
+    for f, info, nbytes in tcp_records:
+        a, b = sorted([(_src(f), f.tcp_sport), (_dst(f), f.tcp_dport)])
+        sess = get_session(info, a, b, "TCP", f)
+        sess.standard_port = sess.standard_port or \
+            1194 in (f.tcp_sport, f.tcp_dport)
+        sess.add(f, info, nbytes=nbytes)
     # First pass: unequivocal packets create sessions; ambiguous
     # transport/data packets join only a known flow afterwards.
     pending = []
     pending_esp = []
     for f in frames:
+        if id(f) in consumed:
+            continue
         src, dst, data = _src(f), _dst(f), f.payload or b""
         if not src or not dst or not data:
             continue
@@ -319,10 +501,7 @@ def analyze_frames(frames):
         dport = f.udp_dport if udp else f.tcp_dport if tcp else 0
         a, b = sorted([(src, sport), (dst, dport)])
         transport = "UDP" if udp else "TCP" if tcp else f"IP/{f.ip_proto}"
-        key = (info["proto"], a, b, transport)
-        sess = sessions.get(key)
-        if sess is None:
-            sess = sessions[key] = _Session(info["proto"], a, b, transport)
+        sess = get_session(info, a, b, transport, f)
         sess.standard_port = sess.standard_port or standard
         sess.add(f, info)
     for f, info in pending:
@@ -332,8 +511,16 @@ def analyze_frames(frames):
         dport = f.udp_dport if udp else f.tcp_dport
         a, b = sorted([(src, sport), (dst, dport)])
         transport = "UDP" if udp else "TCP"
-        sess = sessions.get((info["proto"], a, b, transport))
-        if sess is not None:
+        candidates = [sess for key, sess in sessions.items()
+                      if key[:4] == (info["proto"], a, b, transport)]
+        if info.get("session_id") and candidates:
+            candidates = [sess for sess in candidates
+                          if info["session_id"] in sess.session_ids]
+        if candidates:
+            started = [sess for sess in candidates
+                       if sess.first is not None and sess.first <= f.time]
+            sess = max(started, key=lambda sess: sess.first) \
+                if started else candidates[0]
             sess.add(f, info)
     esp_flows = defaultdict(list)
     for f, info in pending_esp:
@@ -344,9 +531,9 @@ def analyze_frames(frames):
     for (a, b), items in esp_flows.items():
         if len(items) < 2 and frozenset((a[0], b[0])) not in ike_pairs:
             continue
-        sess = sessions.get(("IPsec ESP", a, b, "UDP"))
+        sess = sessions.get(("IPsec ESP", a, b, "UDP", ""))
         if sess is None:
-            sess = sessions[("IPsec ESP", a, b, "UDP")] = \
+            sess = sessions[("IPsec ESP", a, b, "UDP", "")] = \
                 _Session("IPsec ESP", a, b, "UDP")
         sess.standard_port = True
         for f, info in items:
@@ -380,6 +567,9 @@ def analyze_frames(frames):
                   f"keepalives {s.keepalives}, cookie replies {s.cookies}, "
                   f"rekey handshakes {s.rekeys}, max frame {s.max_len} B"
                   + (f", fragmented {s.fragmented}" if s.fragmented else "")
+                  + (f"; control protection "
+                     f"{'/'.join(sorted(s.protections))}"
+                     if s.protections else "")
                   + ("" if s.standard_port else
                      "; non-standard port, structure-confirmed"))
         lines.append("  " + detail)

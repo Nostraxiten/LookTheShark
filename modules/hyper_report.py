@@ -14,7 +14,6 @@ import json
 import re
 from collections import Counter
 
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _SECRET_KEY_RE = re.compile(
     r"(password|passwd|secret|token|api[_-]?key|credential|private|"
     r"authorization|cookie|session)", re.I)
@@ -154,20 +153,15 @@ def build_hyper_html(out_path, findings_raw, config, capture_info,
     from modules.full_report import _packet_lines
 
     anonymize = bool(config.get("anonymize"))
-    anon_map = {}
+    # Shared mapping/labels with the normal and full reports.
+    anon_map = config.setdefault("anon_map", {}) if anonymize else {}
 
     def anon(text):
         text = "" if text is None else str(text)
         if not anonymize or not text:
             return text
-
-        def repl(match):
-            ip = match.group(0)
-            if ip not in anon_map:
-                anon_map[ip] = f"host-{len(anon_map) + 1}"
-            return anon_map[ip]
-
-        return _IPV4_RE.sub(repl, text)
+        from modules.report_builder import anonymize_text
+        return anonymize_text(text, anon_map)
 
     def esc(text):
         return html.escape(anon(text), quote=True)
@@ -199,7 +193,7 @@ def build_hyper_html(out_path, findings_raw, config, capture_info,
         w = fh.write
         w("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n")
         w("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n")
-        w(f"<title>LookingTheShark Hyper Report - {esc(safe_capture.get('name', ''))}</title>\n")
+        w(f"<title>LookTheShark Hyper Report - {esc(safe_capture.get('name', ''))}</title>\n")
         w(f"<style>{_CSS}</style>\n</head>\n<body>\n<div class=\"layout\">\n")
         w("<nav class=\"side\" aria-label=\"Hyper report sections\">\n")
         w("<strong>Hyper report</strong>\n")
@@ -212,7 +206,7 @@ def build_hyper_html(out_path, findings_raw, config, capture_info,
         w("</nav>\n<main>\n")
 
         w("<section class=\"panel\" id=\"summary\">\n")
-        w("<h1>LookingTheShark Hyper Report (100%, repeats included)</h1>\n")
+        w("<h1>LookTheShark Hyper Report (100%, repeats included)</h1>\n")
         w("<p>The normal HTML is the readable cut. This opt-in file trims "
           "nothing: complete capture metadata, untrimmed story, every raw "
           "finding before aggregation with every field, every extractable "

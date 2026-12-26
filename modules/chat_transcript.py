@@ -6,8 +6,9 @@ the capture -- but scattered: the same message shows up in the send
 request and again in every poll response, TCP retransmits repeat
 bytes, and capture order is not conversation order when a packet is
 delayed.  This module reassembles each TCP direction, parses form /
-JSON / query bodies with chat-shaped fields (user/from, to/para,
-msg/message/mensaje, seq/id, ts), deduplicates repeats and reorders
+JSON / query bodies with chat-shaped fields (from/user, to/para,
+msg/message/mensaje, seq/message_id, ts; gzip/deflate bodies decoded),
+deduplicates repeats and reorders
 by the application sequence/timestamp, so the story can print the
 conversation the way the participants read it.
 
@@ -19,6 +20,7 @@ not become chats.
 import html
 import json
 import re
+import zlib
 from collections import defaultdict
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
@@ -27,24 +29,29 @@ from modules import Confidence, Finding
 
 MODULE_ID = "chat"
 
-_SENDER_KEYS = {"user", "username", "usuario", "from", "sender",
-                "remitente", "nick", "author", "autor", "login"}
-_RECIPIENT_KEYS = {"to", "para", "recipient", "destinatario", "peer",
-                   "target", "destino"}
-_TEXT_KEYS = {"msg", "message", "mensaje", "text", "texto", "body",
-              "content", "contenido"}
-_SEQ_KEYS = {"seq", "sequence", "secuencia", "id", "messageid",
-             "msgid", "orden", "num", "number", "n"}
-_TS_KEYS = {"ts", "timestamp", "time", "fecha", "createdat", "sentat",
-            "hora", "date"}
-_ROOM_KEYS = {"room", "channel", "canal", "sala", "chat",
-              "conversation", "thread", "grupo", "group"}
+# Ordered by priority: the first non-empty key wins, so an explicit
+# "from" beats a generic "user" when both are present.
+_SENDER_KEYS = ("from", "sender", "remitente", "user", "username",
+                "usuario", "nick", "author", "autor", "login")
+_RECIPIENT_KEYS = ("to", "recipient", "destinatario", "para", "peer",
+                   "target", "destino")
+_TEXT_KEYS = ("msg", "message", "mensaje", "text", "texto", "body",
+              "content", "contenido")
+# Explicit sequence keys only.  A bare "id" is generic (every JSON API
+# has one) and is handled separately in _messages_from_mapping.
+_SEQ_KEYS = ("seq", "sequence", "secuencia", "messageid", "msgid",
+             "orden", "num", "number", "n")
+_TS_KEYS = ("ts", "timestamp", "sentat", "createdat", "time", "fecha",
+            "hora", "date")
+_ROOM_KEYS = ("room", "sala", "channel", "canal", "conversation",
+              "thread", "grupo", "group", "chat")
 _CHAT_PATH = re.compile(
     r"(chat|message|mensaje|send|poll|inbox|conversation)", re.I)
 _HTTP_START = re.compile(
     rb"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) [^\r\n]* HTTP/1\.[01]\r\n"
     rb"|HTTP/1\.[01] \d{3}[^\r\n]*\r\n")
 _MAX_TEXT = 2000
+_MAX_BODY = 1_000_000  # decompressed HTTP body cap (anti zip-bomb)
 
 
 def _norm_key(key):
@@ -99,29 +106,41 @@ def _parse_seq(value):
         return None
 
 
+def _first(fields, keys, parse):
+    """First key in priority order whose value parses non-empty."""
+    for key in keys:
+        if key in fields:
+            value = parse(fields[key])
+            if value or value == 0:  # seq 0 is a real sequence
+                return value
+    return parse(None)
+
+
 def _messages_from_mapping(data, context):
     """Yield chat messages from one decoded mapping, if chat-shaped."""
     fields = {}
     for key, value in data.items():
         fields.setdefault(_norm_key(key), value)
-    text = next((_clean(fields[k]) for k in _TEXT_KEYS if k in fields), "")
-    sender = next((_clean(fields[k], 80) for k in _SENDER_KEYS
-                   if k in fields), "")
-    recipient = next((_clean(fields[k], 80) for k in _RECIPIENT_KEYS
-                      if k in fields), "")
+    text = _first(fields, _TEXT_KEYS, _clean)
+    sender = _first(fields, _SENDER_KEYS, lambda v: _clean(v, 80))
+    recipient = _first(fields, _RECIPIENT_KEYS, lambda v: _clean(v, 80))
     if not text or not (sender or recipient):
         return
-    seq = next((_parse_seq(fields[k]) for k in _SEQ_KEYS if k in fields),
-               None)
-    ts = next((_parse_ts(fields[k]) for k in _TS_KEYS if k in fields), None)
-    room = next((_clean(fields[k], 80) for k in _ROOM_KEYS if k in fields),
-                "")
+    seq = _first(fields, _SEQ_KEYS, _parse_seq)
+    ts = _first(fields, _TS_KEYS, _parse_ts)
+    room = _first(fields, _ROOM_KEYS, lambda v: _clean(v, 80))
+    chat_path = bool(_CHAT_PATH.search(context.get("path", "")))
+    both_parties = bool(sender and recipient)
+    if seq is None and "id" in fields:
+        # A bare "id" is not chat evidence on its own; only trust it
+        # as the sequence when something else already says "chat".
+        if chat_path or room or both_parties:
+            seq = _parse_seq(fields["id"])
     # Anti false-positive: a lone text+name form is a comment box, not
     # a chat.  Require ordering evidence, a chat-shaped path, both
     # parties, or a room before calling it a conversation.
     if not (seq is not None or ts is not None or room
-            or (sender and recipient)
-            or _CHAT_PATH.search(context.get("path", ""))):
+            or both_parties or chat_path):
         return
     yield {"sender": sender, "recipient": recipient, "text": text,
            "seq": seq, "ts": ts, "room": room, **context}
@@ -155,6 +174,41 @@ def _dechunk(body):
         out += rest[:size]
         body = rest[size + 2:]
     return out
+
+
+def _decode_body(body, headers):
+    """Undo Content-Encoding gzip/deflate, capped against zip-bombs.
+
+    Returns b"" for unknown encodings, corrupt data, or bodies that
+    decompress past _MAX_BODY -- a dropped chat beats a memory DoS.
+    """
+    encoding = headers.get("content-encoding", "").lower()
+    if not encoding or encoding == "identity":
+        return body
+    for codec in reversed([c.strip() for c in encoding.split(",")]):
+        if codec in ("", "identity"):
+            continue
+        if codec == "gzip":
+            wbits_options = (31,)
+        elif codec == "deflate":
+            wbits_options = (15, -15)  # zlib-wrapped, then raw
+        else:
+            return b""
+        decoded = None
+        for wbits in wbits_options:
+            try:
+                inflater = zlib.decompressobj(wbits)
+                decoded = inflater.decompress(body, _MAX_BODY + 1)
+            except zlib.error:
+                decoded = None
+                continue
+            if len(decoded) > _MAX_BODY or inflater.unconsumed_tail:
+                return b""
+            break
+        if decoded is None:
+            return b""
+        body = decoded
+    return body
 
 
 def _http_messages(stream):
@@ -263,7 +317,8 @@ def _extract(frames):
             if path and "?" in path:
                 candidates.append(dict(parse_qsl(urlsplit(path).query,
                                                  keep_blank_values=True)))
-            text_body = body.decode("utf-8", "replace").strip()
+            text_body = _decode_body(body, headers).decode(
+                "utf-8", "replace").strip()
             if text_body:
                 try:
                     candidates.append(json.loads(text_body))
@@ -289,6 +344,10 @@ def _identity(message, user_ips, side):
 def _dedupe(messages, user_ips):
     kept = []
     seen = {}
+    # (sender, text) -> {via: latest kept capture time}; messages are
+    # processed in capture order, so the latest opposite-via entry is
+    # the closest one and the no-seq check stays O(1).
+    recent = {}
     for message in sorted(messages, key=lambda m: m["capture_time"]):
         sender = _identity(message, user_ips, "sender")
         recipient = _identity(message, user_ips, "recipient")
@@ -307,15 +366,17 @@ def _dedupe(messages, user_ips):
             # No application id: a send echoed by a poll seconds later
             # is one message; the same words sent again minutes later
             # are a new one.
+            by_via = recent.get((sender, message["text"]), {})
             duplicate = any(
-                k["sender"] == sender and k["text"] == message["text"]
-                and k["via"] != message["via"]
-                and abs(k["capture_time"] - message["capture_time"]) < 30
-                for k in kept)
+                via != message["via"]
+                and message["capture_time"] - when < 30
+                for via, when in by_via.items())
             if duplicate:
                 continue
         if key is not None:
             seen[key] = message
+        recent.setdefault((sender, message["text"]), {})[message["via"]] \
+            = message["capture_time"]
         kept.append(message)
     return kept
 
