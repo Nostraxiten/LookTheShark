@@ -268,5 +268,5 @@ def test_irc_session_and_smtp_fanout_and_botnet_host():
 
 def test_release_name_is_exact():
     from ui.banner import RELEASE, VERSION
-    assert VERSION == "7.14.10"
-    assert RELEASE == "LookTheShark 7.14.10"
+    assert VERSION == "7.14.12"
+    assert RELEASE == "LookTheShark 7.14.12"

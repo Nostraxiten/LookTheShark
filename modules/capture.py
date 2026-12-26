@@ -129,6 +129,7 @@ _FIELDS = [
     ("tcp.options.sack_perm", "tcp", "options_sack_perm"),
     ("tcp.options.timestamp.tsval", "tcp", "options_timestamp"),
     ("udp.srcport", "udp", "srcport"), ("udp.dstport", "udp", "dstport"),
+    ("udp.payload", "udp", "payload"),
     ("dns.qry.name", "dns", "qry_name"), ("dns.qry.type", "dns", "qry_type"),
     ("dns.flags.response", "dns", "flags_response"),
     ("http.host", "http", "host"), ("http.request.uri", "http", "request_uri"),

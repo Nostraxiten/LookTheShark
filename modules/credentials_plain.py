@@ -174,6 +174,120 @@ def _parse_credentials_from_text(text: str) -> Dict[str, Any]:
     return result
 
 
+
+_USER_TERMS = ("username", "usuario", "account", "cuenta", "login",
+               "correo", "email", "user", "usr")
+_SECRET_TERMS = ("contraseña", "contrasena", "password", "passwd",
+                 "api_key", "apikey", "secret", "token", "clave",
+                 "pass", "pwd")
+_PLACEHOLDERS = {
+    "", "null", "none", "nil", "undefined", "true", "false", "x", "xx",
+    "xxx", "xxxx", "****", "********", "password", "passwd", "pass",
+    "pwd", "secret", "token", "user", "username", "usuario", "admin1234",
+    "changeme", "change-me", "example", "ejemplo", "placeholder",
+    "your_password", "your-password", "tu_clave", "reset", "expired",
+    "required", "invalid", "incorrect", "failed", "failure", "error",
+    "guide", "policy", "field", "input", "form", "page", "recovery",
+    "<password>", "<pass>", "<secret>", "<token>", "[password]",
+    "{password}", "${password}", "%password%",
+}
+# admin1234 is a real-looking value in some labs; do not placeholder it.
+_PLACEHOLDERS.discard("admin1234")
+
+def _term_pattern(terms):
+    alt = "|".join(re.escape(t) for t in terms)
+    return re.compile(
+        r"(?<![A-Za-z0-9_])['\"]?(?P<key>" + alt + r")['\"]?"
+        r"\s*(?:[:=]\s*|\s+)"
+        r"(?:\"(?P<dq>[^\"\r\n]{1,256})\"|'(?P<sq>[^'\r\n]{1,256})'|"
+        r"(?P<bare>[^\s&;,\]}<>\"']{1,256}))",
+        re.IGNORECASE)
+
+_USER_RE = _term_pattern(_USER_TERMS)
+_SECRET_RE = _term_pattern(_SECRET_TERMS)
+_PREFILTER = _USER_TERMS + _SECRET_TERMS
+
+def _clean_value(value):
+    value = urllib.parse.unquote_plus((value or "").strip())
+    value = value.strip(" \t\r\n\"'`")
+    # Sentence punctuation glued to a bare token is not part of the value,
+    # but internal punctuation (cleartext-token-123) is kept.
+    value = value.rstrip(").,;:!?")
+    return value
+
+def _valid_value(value, *, secret=False):
+    if not value or len(value) > 256:
+        return False
+    low = value.lower()
+    if low in _PLACEHOLDERS:
+        return False
+    if set(value) <= {"*", "x", "X", ".", "-"}:
+        return False
+    if value.startswith(("<", "{", "$", "%")) and value.endswith((">", "}", "%")):
+        return False
+    if secret and len(value) < 3:
+        return False
+    # "password= token=***": the next field is not this field's value.
+    if re.search(r"(?<![A-Za-z0-9_])(?:" +
+                 "|".join(re.escape(t) for t in _PREFILTER) +
+                 r")\s*[:=]", low):
+        return False
+    # Reject binary / control soup.
+    bad = sum(1 for c in value if ord(c) < 32 or ord(c) == 127 or c == "\ufffd")
+    return bad == 0
+
+def parse_generic_credentials(text):
+    """Extract (user, secret) pairs from plain text, any order/format.
+
+    Supports key=value, key: value, key value (USER x / PASS y), JSON
+    and URL query strings. A secret term is required; the nearest user
+    term in the same text is paired with it when present.
+    """
+    if not text:
+        return []
+    if "\x00" in text:
+        return []
+    printable = sum(1 for c in text if c.isprintable() or c in "\r\n\t")
+    if printable / max(1, len(text)) < 0.85:
+        return []
+    low = text.lower()
+    if not any(term in low for term in _SECRET_TERMS):
+        return []
+    users = []
+    for m in _USER_RE.finditer(text):
+        value = _clean_value(m.group("dq") or m.group("sq") or m.group("bare"))
+        if _valid_value(value):
+            users.append((m.start(), value))
+    out = []
+    seen = set()
+    for m in _SECRET_RE.finditer(text):
+        value = _clean_value(m.group("dq") or m.group("sq") or m.group("bare"))
+        if not _valid_value(value, secret=True):
+            continue
+        user = ""
+        if users:
+            user = min(users, key=lambda u: abs(u[0] - m.start()))[1]
+        if (user, value) not in seen:
+            seen.add((user, value))
+            out.append({"user": user, "pass": value})
+    return out
+
+def _payload_text(hex_str):
+    """Hex payload -> text, or '' when it is not plausible plain text."""
+    if not hex_str:
+        return ""
+    try:
+        raw = bytes.fromhex(hex_str.replace(":", "").replace(" ", ""))
+    except Exception:
+        return ""
+    if not raw or b"\x00" in raw:
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    printable = sum(1 for c in text if c.isprintable() or c in "\r\n\t")
+    if printable / max(1, len(text)) < 0.85:
+        return ""
+    return text
+
 def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], List[Dict[str, str]]]:
     """Scans packets for unencrypted credentials and emails.
 
@@ -193,6 +307,7 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
     # State tracking for protocols with multi-packet auth (FTP, POP3)
     ftp_sessions = defaultdict(dict)
     pop_sessions = defaultdict(dict)
+    generic_candidates = []
 
     for pkt in packets:
         src = safe_get_attr(pkt, "ip", "src")
@@ -402,6 +517,25 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
             direction = "server" if is_server else "client"
             telnet_streams[stream_key].append((direction, telnet_data))
 
+
+        # ── 7. Generic plain-text credentials (any payload / URI) ──
+        generic_texts = []
+        for layer in ("tcp", "udp"):
+            payload = safe_get_attr(pkt, layer, "payload")
+            if payload:
+                text = _payload_text(payload)
+                if text:
+                    generic_texts.append((layer.upper(), text))
+        if hasattr(pkt, "http"):
+            uri = (safe_get_attr(pkt, "http", "request_full_uri")
+                   or safe_get_attr(pkt, "http", "request_uri"))
+            if uri:
+                generic_texts.append(("HTTP URI", uri))
+        for transport, text in generic_texts:
+            for cred in parse_generic_credentials(text):
+                generic_candidates.append(
+                    (src, dst, cred["user"], cred["pass"], transport))
+
     # ── Post-loop: analyse collected Telnet stream sequences ──────────────────
     _LOGIN_PROMPT    = re.compile(r"login\s*:", re.IGNORECASE)
     _PASSWORD_PROMPT = re.compile(r"password\s*:", re.IGNORECASE)
@@ -456,6 +590,38 @@ def scan_cleartext_data(packets) -> Tuple[List[Finding], List[Dict[str, str]], L
                         "Legacy network device management, embedded systems, or isolated lab environments"
                     )
                 ))
+
+
+    # Generic candidates, deduped against specific-protocol records.
+    for src, dst, user, password, transport in generic_candidates:
+        duplicate = any(
+            rec["src"] == src and rec["dst"] == dst
+            and rec["pass"] == password
+            and (not user or rec["user"] in (user, "<unknown>",
+                                             "<not specified>"))
+            for rec in cred_records)
+        if duplicate:
+            continue
+        u = user or "<unknown>"
+        key = (src, dst, "generic_cred", u, password)
+        if key in seen_creds:
+            continue
+        seen_creds.add(key)
+        cred_records.append({
+            "proto": "Cleartext (generic)", "src": src, "dst": dst,
+            "user": u, "pass": password})
+        findings.append(Finding(
+            title="Cleartext credentials (generic)",
+            description=(f"Plain-text credential terms captured — "
+                         f"User: {u} | Password: {password}"),
+            severity="high", confidence=Confidence.HIGH,
+            module=MODULE_ID,
+            evidence=f"{src} -> {dst} ({transport})",
+            pattern="cleartext_creds",
+            interpretation=(
+                "Unencrypted Credential Transmission | user/password "
+                "terms with values in plain-text payload or URI | "
+                "lab fixtures, synthetic captures or test traffic")))
 
     # Generate Findings for exposed emails
     for rec in email_records:

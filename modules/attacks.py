@@ -1,5 +1,6 @@
 import re
 import struct
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
@@ -1375,10 +1376,15 @@ def detect_exfiltration_adaptive(frames):
                 "transfer split across many destinations | "
                 "multi-endpoint backup, peer-to-peer seeding"))
     
+    sorted_totals = sorted(pair_totals.values())
     for (first_ip, second_ip), item in pairs.items():
-        others = sorted(total for key, total in pair_totals.items()
-                        if key != (first_ip, second_ip))
-        median_total = others[len(others) // 2] if others else 0
+        if len(sorted_totals) > 1:
+            own = pair_totals[(first_ip, second_ip)]
+            pos = bisect_left(sorted_totals, own)
+            k = (len(sorted_totals) - 1) // 2
+            median_total = sorted_totals[k] if k < pos else sorted_totals[k + 1]
+        else:
+            median_total = 0
         threshold = max(5 * 1024 * 1024, median_total * 20)
         for src, dst in ((first_ip, second_ip), (second_ip, first_ip)):
             sent = item["bytes"].get((src, dst), 0)
