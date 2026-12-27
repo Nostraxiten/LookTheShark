@@ -1587,6 +1587,16 @@ def analyze_packets_detailed(packets, synthetic_suspect=False, decrypt_cfg=None)
     if decrypt_cfg is None:
         from modules.decryptor import load_config as _load_dec_cfg
         decrypt_cfg = _load_dec_cfg(auto_decrypt=True)
+    for _warn in getattr(decrypt_cfg, "warnings", []):
+        findings.append(Finding(
+            title="Decryption skipped: cryptography not installed",
+            description=_warn, severity="low", confidence=Confidence.HIGH,
+            module=MODULE_ID, evidence=_warn,
+            pattern="decryption_dependency_missing",
+            interpretation=(
+                "Missing Optional Dependency | key material supplied but "
+                "cryptography absent, so nothing was decrypted with it | "
+                "core/Termux install without requirements-full.txt")))
     try:
         from modules.vpn import analyze_frames as _vpn_analyze
         vpn_result = _vpn_analyze(all_frames, decrypt_cfg=decrypt_cfg)

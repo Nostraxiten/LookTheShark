@@ -56,6 +56,7 @@ class DecryptionConfig:
     esp_sas: Dict[int, dict] = field(default_factory=dict)
     symmetric_keys: List[dict] = field(default_factory=list)
     auto_decrypt: bool = True
+    warnings: List[str] = field(default_factory=list)
 
 
 def _parse_keylog_file(path: str, target: Dict[str, Dict[bytes, bytes]]) -> None:
@@ -109,6 +110,16 @@ def load_config(
     if rsa_key and os.path.isfile(rsa_key) and _HAS_CRYPTO:
         with open(rsa_key, "rb") as f:
             cfg.rsa_key = serialization.load_pem_private_key(f.read(), password=None)
+
+    # Key material was supplied but the optional cryptography package is
+    # missing: say so instead of silently decrypting nothing.  XOR/RC4/DES
+    # are pure-Python and still run.
+    if not _HAS_CRYPTO and (keylog or env_keylog or rsa_key or esp_sa
+                            or keys_file):
+        cfg.warnings.append(
+            "cryptography is not installed, so keylog/RSA/ESP/AES/ChaCha20 "
+            "decryption was skipped (install requirements-full.txt); "
+            "pure-Python XOR/RC4/DES still ran")
 
     if esp_sa:
         if os.path.isfile(esp_sa):
@@ -257,6 +268,8 @@ def decrypt_with_symmetric_key(data: bytes, algo: str, key: bytes, iv: Optional[
         return xor_bytes(data, key)
     if algo == "rc4":
         return rc4_crypt(key, data)
+    if algo in ("des", "des-cbc", "des-ecb"):
+        return _des_decrypt(key, data, mode="ecb" if "ecb" in algo else "cbc", iv=iv)
     if not _HAS_CRYPTO:
         return None
     try:
@@ -300,10 +313,6 @@ def decrypt_with_symmetric_key(data: bytes, algo: str, key: bytes, iv: Optional[
                 return None
             dec = Cipher(alg, modes.CBC(use_iv)).decryptor()
             return _unpad_pkcs7(dec.update(ct) + dec.finalize(), 8)
-        if algo in ("des", "des-cbc", "des-ecb"):
-            # Pure-Python or decrepit fallback? cryptography removed single DES,
-            # so use pure-Python DES if needed.
-            return _des_decrypt(key, data, mode="ecb" if "ecb" in algo else "cbc", iv=iv)
     except Exception:
         return None
     return None

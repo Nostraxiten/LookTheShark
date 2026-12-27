@@ -3,15 +3,20 @@
 import os
 import sys
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from modules.capture import read_once
+from modules import decryptor
 from modules.decryptor import load_config
 from modules.story import analyze_packets_detailed
 from modules.tls_analysis import tls_findings
 from modules.vpn import analyze_frames as vpn_analyze
+
+needs_crypto = pytest.mark.skipif(not decryptor._HAS_CRYPTO, reason="cryptography not installed (core)")
 
 FIX_DIR = os.path.join(os.path.dirname(__file__), "fixtures", "crypto")
 
@@ -55,10 +60,15 @@ def test_decrypt_weak_symmetric_ciphers_with_keys():
     dec_text = "\n".join(d["preview"] for d in res["decrypted"])
     assert "FLAG{rc4_decrypted}" in dec_text
     assert "FLAG{des_decrypted}" in dec_text
-    assert "FLAG{aes_ecb_decrypted}" in dec_text
-    assert "FLAG{aes_cbc_decrypted}" in dec_text
+    if decryptor._HAS_CRYPTO:
+        assert "FLAG{aes_ecb_decrypted}" in dec_text
+        assert "FLAG{aes_cbc_decrypted}" in dec_text
+    else:
+        assert any(f.pattern == "decryption_dependency_missing"
+                   for f in res["findings"])
 
 
+@needs_crypto
 def test_tls_weak_audit_and_rsa_plus_keylog_decryption():
     cap = read_once(_pcap("04_tls_weak_10_12_rsa.pcap"))
     frames = cap.packets
@@ -80,6 +90,7 @@ def test_tls_weak_audit_and_rsa_plus_keylog_decryption():
     assert any("GET /secret HTTP/1.1" in d["preview"] for d in res_kl["decrypted"])
 
 
+@needs_crypto
 def test_tls13_modern_keylog_decryption():
     cap = read_once(_pcap("05_tls13_modern_chacha_gcm.pcap"))
 
@@ -95,6 +106,7 @@ def test_tls13_modern_keylog_decryption():
     assert "FLAG{tls13_chacha20_decrypted}" in dec_text
 
 
+@needs_crypto
 def test_vpn_audit_and_esp_decryption():
     cfg = load_config(keys_file=os.path.join(FIX_DIR, "keys.json"))
     cap = read_once(_pcap("06_vpn_protocols_and_esp.pcap"))
@@ -107,3 +119,15 @@ def test_vpn_audit_and_esp_decryption():
     assert "vpn_unencrypted_l2tp" in patterns
     assert "vpn_unencrypted_openvpn" in patterns
     assert "vpn_esp_decrypted" in patterns
+
+
+def test_des_and_warning_without_cryptography(monkeypatch):
+    monkeypatch.setattr(decryptor, "_HAS_CRYPTO", False)
+    cfg = load_config(keys_file=os.path.join(FIX_DIR, "keys.json"))
+    assert cfg.warnings and "cryptography" in cfg.warnings[0]
+    cap = read_once(_pcap("03_weak_ciphers_rc4_des_aes.pcap"))
+    res = analyze_packets_detailed(cap.packets, decrypt_cfg=cfg)
+    dec_text = "\n".join(d["preview"] for d in res["decrypted"])
+    assert "FLAG{des_decrypted}" in dec_text
+    assert any(f.pattern == "decryption_dependency_missing"
+               for f in res["findings"])
